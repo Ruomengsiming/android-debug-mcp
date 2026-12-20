@@ -16,7 +16,7 @@ jobs:
           - os: windows-latest
             artifact: android-debug-mcp-windows-x64
             suffix: ".exe"
-          - os: macos-13
+          - os: macos-15-intel
             artifact: android-debug-mcp-macos-x64
             suffix: ""
           - os: macos-14
@@ -40,11 +40,12 @@ jobs:
         run: python -m pip install --upgrade pip pyinstaller
 
       # 单文件（--onefile）；.spec 负责把 src/android_debug_mcp/data 打包到包内相对位置。
+      # 用折叠标量 >- 拼成单行：Windows 默认 shell 是 pwsh，不认 bash 的 \ 续行。
       - name: Build onefile
-        run: |
-          python -m PyInstaller --noconfirm \
-            --distpath "dist/singlefile/${{ matrix.artifact }}" \
-            android-debug-mcp.spec
+        run: >-
+          python -m PyInstaller --noconfirm
+          --distpath "dist/singlefile/${{ matrix.artifact }}"
+          android-debug-mcp.spec
 
       # 二进制改名为平台化文件名，避免同一 Release 内撞名。
       - name: Rename to platform artifact name
