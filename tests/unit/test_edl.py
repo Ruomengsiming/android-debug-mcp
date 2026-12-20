@@ -142,7 +142,11 @@ class TestDetect(unittest.TestCase):
         self.assertEqual(cm.exception.code, ErrorCode.TOOL_MISSING)
         # 驱动/权限前置缺失（区别于「无依赖缺失」）。
         self.assertIn("驱动", cm.exception.message)
-        self.assertIn("Zadig", cm.exception.hint)
+        # hint 按平台给出安装/权限指引（Windows→Zadig，POSIX→udev 规则）。
+        if sys.platform.startswith("win"):
+            self.assertIn("Zadig", cm.exception.hint)
+        else:
+            self.assertIn("udev", cm.exception.hint)
 
     def test_macos_tool_missing(self):
         cfg = StubConfig()
