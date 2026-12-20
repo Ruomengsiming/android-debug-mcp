@@ -186,29 +186,34 @@ SMOKE_RESULT: PASS
 **实现**（配置驱动，保留探针作回退）：
 - `defaults.toml` 新增 `[recovery.capture]`：`mode="auto"`（`auto|skyward_capture|drm_probe`）、
   `binary="/system/bin/recovery"`、`subcommand="capture"`、`frame_prefix="cap-"`、
-  `remote_dir="/tmp/.adm_sky_cap"`、`link_name="/tmp/.adm_skyward"`。
+  `remote_dir="/tmp/.adm_sky_cap"`、`link_name="/tmp/.adm_skyward"`、
+  `output_style="positional"`（`positional|flag`）。
 - `fastboot.py`：`_skyward_ensure_link(ctx, serial, binary, link_name)`（**argv[0] 加固**：`ln -sf`
-  幂等重建软链，使进程名基名 ≠ `recovery`）+ `skyward_capture_available(ctx, serial)` 检测
+  幂等重建软链，使进程名基名不落拦截集合 `{recovery, 7za, avbctl, resetprop, unzip, zstd}`；
+  命中 → `INVALID_ARG`）+ `skyward_capture_available(ctx, serial)` 检测
   （**先 `ln -sf` 确保软链**、再运行 `<link_name> <subcommand> --help`，`exit_code==0` 且 stdout 含
   帧前缀即可用；子命令不存在时退出码非 0，真机为 2）+ `_skyward_screenshot`
-  （**先 `ln -sf`** → `mkdir -p <唯一目录>` → `capture --count 1`（经软链）→ **从 stdout 解析落盘
+  （**先 `ln -sf`** → `mkdir -p <唯一目录>` → `capture --count 1`（经软链；`output_style=positional`
+  为 `<OUT>` 位置参数、`flag` 为 `--out <DIR>` 标志）→ **从 stdout 解析落盘
   文件名与尺寸**（绝不硬编码）→ `pull` → `raw_to_png(pitch=w*4, frame_layout=probe.frame_layout)` →
   `rm -r` 清理目录；**不删软链**，留 `/tmp` 供复用）。
 - 分派：`auto` 探测可用则走 skyward、不可用回退 `_probe_screenshot`（DRM 探针）；`skyward_capture`
-  不可用→`TOOL_MISSING`；`drm_probe` 强制探针；非法→`INVALID_ARG`。返回键与 `drm_probe` 一致
-  （另加 `captureStdout`；`fbId`/`frame` 恒 `None`，两通道键集合一致）。
-- **argv[0] 加固说明**：Skyward 某些构建的 `main.rs` 按 argv[0] 分派——进程名文件名 == `recovery`
-  时无论什么参数都直接进服务分支（跑 UI、设面板模式→atomic commit），会**弄黑 recovery 界面且
-  clap 不执行**。故检测/执行一律改走 `/tmp` 软链（`recovery.capture.link_name`，基名必须 ≠
-  `recovery`；此处 `.adm_skyward`），使进程名永不为 `recovery`；`ln -sf` 幂等、清理不删软链。
+  不可用→`TOOL_MISSING`；`drm_probe` 强制探针；`mode`/`output_style` 非法→`INVALID_ARG`。
+  返回键与 `drm_probe` 一致（另加 `captureStdout`；`fbId`/`frame` 恒 `None`，两通道键集合一致）。
+- **argv[0] 加固说明**：Skyward 某些构建的 `main.rs` 在 clap 之前按 argv[0] 分派——进程名基名
+  命中 `{recovery, 7za, avbctl, resetprop, unzip, zstd}` 即绕过 clap：`recovery` 直接进服务分支
+  （跑 UI、设面板模式→atomic commit，弄黑 recovery 界面且 clap 不执行）、其余 5 个（安装脚本用的
+  辅助工具名）进安装脚本分支。故检测/执行一律改走 `/tmp` 软链（`recovery.capture.link_name`，
+  基名必须不落该集合；此处 `.adm_skyward`），使进程名永不被拦截；`ln -sf` 幂等、清理不删软链。
+  `output_style=flag`（`--out`）形态来自另一 Skyward 构建报告，**未真机验证**（设备当时被占用）。
 
 **真机验证**（证据 `probes/skyward_capture_findings.md`，已去敏化）：`<serial_A>`（Mi MIX4，Skyward
 recovery）执行 `recovery capture --count 1 /tmp/sky_cap_test` → 退出码 0、stdout 自报
 `/tmp/sky_cap_test/cap-000.rgba 1080x2400 in 48 ms`、落盘 10368000 字节（=1080×2400×4，精确吻合）、
 raw 非 PNG/JPEG、首字节 `F3F3F3FF`（R,G,B,A 且 A=FF，与 `rgbx` 布局一致）。
 
-**单测**：`TestSkywardCapture`（stdout 解析、检测、argv[0] 加固软链、分派、错误路径、端到端）共 24 项；
-**单测 312 全绿**。
+**单测**：`TestSkywardCapture`（stdout 解析、检测、argv[0] 加固软链、output_style 两种 argv 形态与
+非法值、分派、错误路径、端到端）共 30 项；**单测 318 全绿**。
 
 ---
 
@@ -265,8 +270,9 @@ TOOLS 53
 |---|---|---|
 | system 域 `screencap` 真机路径 | **已验证** | `recovery_screenshot serial=<serial_B>` → `channel=screencap`、1128265 B、1080x2400 |
 | recovery 域截图（DRM 探针） | **已验证（双机）** | `channel=drm_probe`，MIX4 1080×2400 与 15 Ultra 1440×3200，GETFB/PRIME/mmap/dump 全链路真机 |
-| recovery 域截图（`skyward_capture` 内置 capture） | **已验证** | `recovery capture --count 1` 于 <serial_A>（Skyward recovery）→ 退出码 0、stdout 自报 `cap-000.rgba 1080x2400 in 48 ms`、10368000 B raw RGBA（A=FF）、像素内存序 R,G,B,A；证据 `probes/skyward_capture_findings.md`。**argv[0] 加固**：直接调 `/system/bin/recovery` 与经软链 `/tmp/.adm_skyward` 两种调用均正常（exit 0、同字节数），但软链在**所有**构建下都安全（进程名基名=`.adm_skyward` ≠ `recovery`，规避按 argv[0] 分派的服务分支）；当前实现默认改走软链（`recovery.capture.link_name`） |
+| recovery 域截图（`skyward_capture` 内置 capture） | **已验证** | `recovery capture --count 1` 于 <serial_A>（Skyward recovery）→ 退出码 0、stdout 自报 `cap-000.rgba 1080x2400 in 48 ms`、10368000 B raw RGBA（A=FF）、像素内存序 R,G,B,A；证据 `probes/skyward_capture_findings.md`。**argv[0] 加固**：直接调 `/system/bin/recovery` 与经软链 `/tmp/.adm_skyward` 两种调用均正常（exit 0、同字节数），但软链在**所有**构建下都安全（进程名基名=`.adm_skyward`，不落拦截集合 `{recovery, 7za, avbctl, resetprop, unzip, zstd}`，规避按 argv[0] 分派的服务/安装脚本分支）；当前实现默认改走软链（`recovery.capture.link_name`） |
 | 截图**颜色通道序** | **已验证（双机）** | `rgbx`（内存序 R,G,B,X）在 MIX4 与 15 Ultra 上均与真机显示一致（蓝 WLAN / 红 清除数据 / 绿 安装 / 紫 恢复）；旧 `bgrx` 假设两机均复现 R↔B 对调。见 §4.6 |
+| `skyward_capture` 的 `output_style=flag`（`--out <DIR>`）形态 | **未验证** | 来自另一 Skyward 构建报告（`--out/--count/--interval/--card`），该设备当时被占用；仅单测覆盖 argv 形态，未真机验证 |
 | 多设备枚举与歧义拒绝 | **已验证** | `device_list` 双设备、无 serial → `MULTIPLE_DEVICES` |
 | `recovery_input` 滚动注入 | **已验证** | dry-run(L2)→令牌→执行 `injected=true`；垂直滚动屏幕变化（前后截图）；动态 scale 发现 |
 | `recovery_input` tap 动作项（安装/清除数据/重启） | **未验证** | 刻意未做（避免触发破坏性 recovery 动作）；仅验证滚动与返回导航 |

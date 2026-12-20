@@ -11,8 +11,10 @@
   配置选通道：`skyward_capture`（设备侧 recovery 二进制内置帧缓冲截图子命令，raw RGBA→PNG，
   帧落设备侧 `/tmp` 后 pull）/ `drm_probe`（drmscreen64 探针）；`auto` 先探测再择优、不可用回退探针）；
   `skyward_capture` 通道做 **argv[0] 加固**：检测/执行一律改走 `/tmp` 软链（`recovery.capture.link_name`，
-  `ln -sf` 幂等），使进程名基名 ≠ `recovery`（Skyward 某些构建的 main.rs 按 argv[0] 分派，
-  进程名 == `recovery` 会直接进服务分支、把 recovery 界面弄黑且 clap 不执行）；
+  `ln -sf` 幂等），使进程名基名不落拦截集合 {recovery, 7za, avbctl, resetprop, unzip, zstd}
+  （Skyward 某些构建的 main.rs 在 clap 前按 argv[0] 分派：`recovery` 直接进服务分支把 recovery
+  界面弄黑且 clap 不执行，其余 5 个进安装脚本分支）；capture 输出目录写法由
+  `recovery.capture.output_style`（positional|flag）决定；
   L0 只读；标 **unverified**（§12 泛化）。
 """
 
@@ -607,34 +609,66 @@ def _probe_screenshot(ctx: Any, serial: str, pull_local: Optional[str], max_widt
 
 # ---- recovery 域 skyward_capture 通道（设备侧 recovery 二进制内置帧缓冲截图子命令） ----
 
+# Skyward 某些构建的 main.rs 在 clap 之前按 argv[0] 分派：进程名基名命中下列任一名字都不会走到
+# clap 解析——`recovery` 直接进服务分支（跑 UI、设面板模式→atomic commit，弄黑界面），其余 5 个
+# （`7za`/`avbctl`/`resetprop`/`unzip`/`zstd`，安装脚本用的辅助工具名）进安装脚本分支。两者都会
+# 绕过 capture 子命令，造成通道不可用甚至弄黑界面。故软链基名命中集合即视为配置错误（INVALID_ARG）。
+_SKYWARD_RESERVED_BASENAMES = ("recovery", "7za", "avbctl", "resetprop", "unzip", "zstd")
+
+# capture 输出目录的两种写法：
+#   positional = `<OUT>` 作位置参数（MIX4 `skyward 0.6.1` 构建实测：`Usage: recovery capture [OPTIONS] <OUT>`）
+#   flag       = 作 `--out <DIR>` 标志（另一 Skyward 构建报告：`--out/--count/--interval/--card`；**未真机验证**）
+_SKYWARD_OUTPUT_STYLES = ("positional", "flag")
+
+
 def _skyward_capture_config(ctx: Any) -> Dict[str, str]:
-    """读取 skyward_capture 通道配置（一律经 get_policy，绝不写字面量）。"""
+    """读取 skyward_capture 通道配置（一律经 get_policy，绝不写字面量）。
+
+    `output_style` 取值非法 → 配置错误（`INVALID_ARG`，不新增错误码）：两种写法都只影响
+    capture argv 的形态，解析/返回逻辑不变。
+    """
+    output_style = str(ctx.config.get_policy("recovery.capture.output_style")).strip().lower()
+    if output_style not in _SKYWARD_OUTPUT_STYLES:
+        raise MCPError(
+            ErrorCode.INVALID_ARG,
+            f"recovery.capture.output_style 非法: {output_style!r}",
+            hint="配置应为 positional | flag（docs/CONFIG.md）；flag 形态未真机验证",
+            evidence={"tool": "recovery_screenshot", "outputStyle": output_style,
+                      "allowed": list(_SKYWARD_OUTPUT_STYLES)},
+            level="L0",
+            actionable="blocker",
+        )
     return {
         "binary": str(ctx.config.get_policy("recovery.capture.binary")),
         "subcommand": str(ctx.config.get_policy("recovery.capture.subcommand")),
         "frame_prefix": str(ctx.config.get_policy("recovery.capture.frame_prefix")),
         "remote_dir": str(ctx.config.get_policy("recovery.capture.remote_dir")).rstrip("/"),
         "link_name": str(ctx.config.get_policy("recovery.capture.link_name")),
+        "output_style": output_style,
     }
 
 
 def _skyward_ensure_link(ctx: Any, serial: str, binary: str, link_name: str) -> bool:
     """确保设备侧软链 `link_name` 指向 `binary`（`ln -sf`，argv 数组，绝不拼 shell 串）。
 
-    **argv[0] 加固**：Skyward 某些构建的 `main.rs` 按 argv[0] 分派——只要进程名文件名等于
-    `recovery`，无论什么参数都直接进服务分支（跑 UI、设面板模式→atomic commit），会把用户
-    recovery 界面弄黑且 clap 不执行。故检测/执行一律改走 `/tmp` 软链调用，使进程名基名
-    （=`link_name` 基名）≠ `recovery`（真机验证：软链 `.adm_skyward capture` 正常 exit 0）。
+    **argv[0] 加固**：Skyward 某些构建的 `main.rs` 按 argv[0] 分派——进程名基名命中
+    `_SKYWARD_RESERVED_BASENAMES` 即绕过 clap：`recovery` 进服务分支（跑 UI、设面板模式→atomic
+    commit，弄黑界面），`7za`/`avbctl`/`resetprop`/`unzip`/`zstd` 进安装脚本分支。故检测/执行
+    一律改走 `/tmp` 软链调用，使进程名基名（=`link_name` 基名）不落该集合
+    （真机验证：软链 `.adm_skyward capture` 正常 exit 0）。
     `ln -sf` 幂等：无则创建、有则覆盖，始终指向 `binary`，可反复调用保持一致。
 
     返回 `True` 表示软链就绪；`False` 表示设备侧 `ln -sf` 失败（调用方决定处置）。
     """
-    if os.path.basename(link_name) == "recovery":
+    if os.path.basename(link_name) in _SKYWARD_RESERVED_BASENAMES:
         raise MCPError(
             ErrorCode.INVALID_ARG,
-            f"recovery.capture.link_name 基名不得为 'recovery': {link_name!r}",
-            hint="软链基名 == recovery 会重新触发 argv[0] 服务分支（弄黑界面）；改为如 /tmp/.adm_skyward",
-            evidence={"tool": "recovery_screenshot", "linkName": link_name, "binary": binary},
+            f"recovery.capture.link_name 基名命中 argv[0] 拦截集合: {link_name!r}",
+            hint="软链基名不得为 " + "/".join(_SKYWARD_RESERVED_BASENAMES)
+                 + "（`recovery` 进服务分支弄黑界面、其余 5 个进安装脚本分支，均绕过 clap）；"
+                 "改为如 /tmp/.adm_skyward",
+            evidence={"tool": "recovery_screenshot", "linkName": link_name, "binary": binary,
+                      "reservedBasename": list(_SKYWARD_RESERVED_BASENAMES)},
             level="L0",
             actionable="blocker",
         )
@@ -700,8 +734,10 @@ def _skyward_screenshot(ctx: Any, serial: str, pull_local: Optional[str],
                         max_width: Optional[int]) -> Dict[str, Any]:
     """recovery 域：设备侧 recovery 二进制内置帧缓冲截图通道（raw RGBA → PNG）。
 
-    调用签名 `recovery capture [--count N] [--interval MS] [--card PATH] <OUT>`；`<OUT>` 是
-    输出**目录**（recovery 态 `/sdcard` 未挂载、不可写，故落 `/tmp`）。帧为 **raw RGBA、
+    调用签名按 `recovery.capture.output_style` 二选一：`positional`（MIX4 0.6.1 实测）为
+    `recovery capture [--count N] [--interval MS] [--card PATH] <OUT>`（`<OUT>` 位置参数）；
+    `flag`（另一 Skyward 构建报告，未真机验证）为 `recovery capture --out <DIR> [--count N] ...`。
+    `<OUT>` 是输出**目录**（recovery 态 `/sdcard` 未挂载、不可写，故落 `/tmp`）。帧为 **raw RGBA、
     无文件头、无行 padding**（`pitch = width*4`）。尺寸**从 capture 自报的 stdout 解析**
     （不硬编码 1080x2400）；解析失败 → `UNSUPPORTED`，绝不编造。像素通道序沿用
     `probe.frame_layout`（默认 `rgbx`=R,G,B,X，与探针通道一致）。
@@ -712,8 +748,8 @@ def _skyward_screenshot(ctx: Any, serial: str, pull_local: Optional[str],
     from .probe import raw_to_png
 
     cfg = _skyward_capture_config(ctx)
-    # argv[0] 加固：先确保 /tmp 软链（基名 ≠ recovery），再经软链调 capture（否则某些构建按
-    # argv[0]==recovery 分派直接进服务分支、弄黑界面且 clap 不执行）。
+    # argv[0] 加固：先确保 /tmp 软链（基名不落拦截集合），再经软链调 capture（否则某些构建按
+    # argv[0] 分派直接进服务分支/安装脚本分支、弄黑界面且 clap 不执行）。
     if not _skyward_ensure_link(ctx, serial, cfg["binary"], cfg["link_name"]):
         raise MCPError(
             ErrorCode.DEVICE_GONE,
@@ -736,7 +772,12 @@ def _skyward_screenshot(ctx: Any, serial: str, pull_local: Optional[str],
             level="L0",
             actionable="retryable",
         )
-    argv = [cfg["link_name"], cfg["subcommand"], "--count", "1", out_dir]
+    if cfg["output_style"] == "flag":
+        # `--out <DIR>` 标志形态（另一 Skyward 构建报告；未真机验证）。
+        argv = [cfg["link_name"], cfg["subcommand"], "--out", out_dir, "--count", "1"]
+    else:
+        # `<OUT>` 位置参数形态（MIX4 `skyward 0.6.1` 构建实测）。
+        argv = [cfg["link_name"], cfg["subcommand"], "--count", "1", out_dir]
     res = run_shell(ctx, serial, *argv, timeout_ms=None)
     if res.exit_code != 0:
         raise MCPError(

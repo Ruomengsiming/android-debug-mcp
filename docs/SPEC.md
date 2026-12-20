@@ -350,11 +350,15 @@
   `recovery` 二进制**内置** `capture` 子命令（`recovery capture [--count N] [--interval MS]
   [--card PATH] <OUT>`；`<OUT>` 是输出**目录**，默认 `--card /dev/dri/card0`=DRM/KMS）；
   输出 **raw RGBA** `cap-000.rgba` 起递增，**无 PNG/JPEG 封装、无文件头、无行 padding**
-  （1080×2400×4=10,368,000 B/帧）。**argv[0] 加固**：Skyward 某些构建的 `main.rs` 按 argv[0]
-  分派——进程名文件名 == `recovery` 时无论什么参数都直接进服务分支（跑 UI、设面板模式→atomic
-  commit），会**弄黑 recovery 界面且 clap 不执行**；故检测/执行一律改走 `/tmp` 软链
-  （`recovery.capture.link_name`，默认 `/tmp/.adm_skyward`，`ln -sf` 幂等重建），使进程名基名 ≠
-  `recovery`（真机验证：软链 `.adm_skyward capture --count 1 <dir>` 正常 exit 0）。
+  （1080×2400×4=10,368,000 B/帧）。**argv[0] 加固**：Skyward 某些构建的 `main.rs` 在 clap 之前
+  按 argv[0] 分派——进程名基名命中集合 `{recovery, 7za, avbctl, resetprop, unzip, zstd}` 即绕过
+  clap：`recovery` 直接进服务分支（跑 UI、设面板模式→atomic commit，弄黑 recovery 界面且 clap
+  不执行），其余 5 个（安装脚本用的辅助工具名）进安装脚本分支；故检测/执行一律改走 `/tmp` 软链
+  （`recovery.capture.link_name`，默认 `/tmp/.adm_skyward`，`ln -sf` 幂等重建），使进程名基名不落
+  该集合（真机验证：软链 `.adm_skyward capture --count 1 <dir>` 正常 exit 0）。软链基名命中集合
+  → 配置错误（`INVALID_ARG`，不静默分派）。capture 输出目录写法由 `recovery.capture.output_style`
+  决定：`positional`（`<OUT>` 位置参数，MIX4 0.6.1 构建实测）/ `flag`（`--out <DIR>` 标志，另一
+  Skyward 构建报告；**未真机验证**）；非法 → `INVALID_ARG`。
   检测 = **先 `ln -sf` 确保软链**、再运行 `<link_name> <subcommand> --help`：`exit_code==0`
   且 stdout 含帧前缀（`cap-`）即可用（子命令不存在时退出码非 0，真机为 2）。尺寸**从 capture
   自报的 stdout 解析**（形如 `<OUT>/cap-000.rgba 1080x2400 in 48 ms`），**绝不硬编码**；解析不到
@@ -375,7 +379,8 @@
   `fbdev` 回落**未实现**（真机无 `/dev/fb0`；如遇支持 fbdev 的老 recovery，按 §2.4 通道③另行扩展）。
 - **可能错误**：`WRONG_MODE`（不在 system/recovery 域）、`UNSUPPORTED`（无可用通道或读回受限、
   skyward stdout 未自报尺寸）、`TOOL_MISSING`（recovery 域探针缺失 / skyward 强制模式子命令不可用）、
-  `BUSINESS_FAILURE`（skyward capture 执行失败）、`INVALID_ARG`（`recovery.capture.mode` 配置非法）、
+  `BUSINESS_FAILURE`（skyward capture 执行失败）、`INVALID_ARG`（`recovery.capture.mode` /
+  `recovery.capture.output_style` 配置非法、软链基名命中 argv[0] 拦截集合）、
   `DEVICE_GONE`。
 - **前置条件**：域 ∈ {system, recovery}。
 - **审批级**：**L0 只读**（不改设备状态）。**dry-run**：`—`。
@@ -1290,7 +1295,7 @@ while attempts < max_attempts:
 | U5 | 主机/设备侧 `fastboot oem` 子命令面 | 因厂商而异，无通用证据 | **unknown** | **默认全禁**（`forbidden_fastboot_sub`）；要开启需用户显式配置并自担风险 |
 | U6 | 引导链刷写对普通用户的风险面 | 无实测、后果不可逆（变砖） | **未解且高风险** | 默认禁（`allow_bootloader_flash=false`）；解锁需**用户显式开关** + 确认令牌 + 备份 |
 | U7 | 9008/EDL 事实来源权威性 | 无 AOSP 官方文档；仅行业通行认知（CSDN 等，标注 AI 创作） | **非官方，采信需谨慎** | 规格中已标注「行业通行认知，非 AOSP 官方文档」（§1.5/§5.2）；不把单一来源当权威；实现**不依赖**未验证的厂商细节（firehose 文件名、免授权引导等仅作提示） |
-| U8 | **recovery 域截图**（`recovery_screenshot`）：recovery 无 `screencap`/fbdev，画面来自 DRM/KMS（高通 `msm_drm`/DPU，`/dev/dri/card0`）；读回 scanout 帧**无标准 API，但 legacy `GETFB`(0xAD) 路径已真机验证可行**（`GETFB2`(0xCE) 在 msm/DPU 返回 `EINVAL`） | 真机只读探测（<serial_A>，recovery）：`screencap`/`screenshot`/`fbcat`/`minui` 均不存在；`/dev/fb0`、`/dev/graphics/*` 不存在；`/sys/class/drm` 仅 card0/`card0-DSI-1`(connected)/`sde-crtc-0/1`/`renderD128`（**无 `card0-plane*`**）；`/sys/kernel/debug` 不存在 | **已真机验证读回成功（<serial_A> 与 <serial_B> 双机）；建议保持 `unverified`（§12）以便其它设备复验** | Phase 1 注册返回 `NOT_IMPLEMENTED`；Phase 2 探针路径**已证可行**：plane 63→crtc 132→fb_id 59→`GETFB`→`PRIME_HANDLE_TO_FD`→`mmap`，1080×2400×4=10,444,800 B，内存序 `RGBX8888`=R,G,B,X（`probe.frame_layout=rgbx`，旧 BGRX 假设会把蓝/红图标读成橙/蓝——见 §R5 修订）/`pitch=4352`，拉回 `probes/color_mix4.png`、`color_15ultra.png` 目视确认为 **Skyward TWRP 界面且颜色与真机一致**；**每次截图须重枚举 fb_id + 有限重试**（TWRP 持续重提交）；`/dev/dri/card0` 的 `read()` 阻塞，唯一读回=mmap PRIME fd；需 `CAP_SYS_ADMIN`（recovery `su` 具备）；读不回**必须** `UNSUPPORTED`（**绝不**返回全黑/空白图冒充成功）；**新通道（skyward_capture）**：Skyward 系 recovery 的 `recovery` 二进制**内置** `capture` 子命令（`recovery capture [--count N] [--interval MS] [--card PATH] <OUT>`，输出 raw RGBA `cap-000.rgba` 起递增、无文件头/无行 padding），已真机验证（`<serial_A>` 1080×2400、10368000 B，stdout 自报 `cap-000.rgba 1080x2400 in 48 ms`，见 `probes/skyward_capture_findings.md`）；`recovery.capture.mode` 配置驱动：`auto`（先探测 `--help` 的 exit 0 + stdout 含 `cap-`，可用则走该通道、否则回退 DRM 探针）/`skyward_capture`（强制，不可用→`TOOL_MISSING`）/`drm_probe`（强制探针）；尺寸**从 stdout 解析**，绝不硬编码；帧落 `/tmp`（recovery 态 `/sdcard` 未挂载不可写）；替代：TWRP GUI 手动截图、`logs_screenshot`（system 域） |
+| U8 | **recovery 域截图**（`recovery_screenshot`）：recovery 无 `screencap`/fbdev，画面来自 DRM/KMS（高通 `msm_drm`/DPU，`/dev/dri/card0`）；读回 scanout 帧**无标准 API，但 legacy `GETFB`(0xAD) 路径已真机验证可行**（`GETFB2`(0xCE) 在 msm/DPU 返回 `EINVAL`） | 真机只读探测（<serial_A>，recovery）：`screencap`/`screenshot`/`fbcat`/`minui` 均不存在；`/dev/fb0`、`/dev/graphics/*` 不存在；`/sys/class/drm` 仅 card0/`card0-DSI-1`(connected)/`sde-crtc-0/1`/`renderD128`（**无 `card0-plane*`**）；`/sys/kernel/debug` 不存在 | **已真机验证读回成功（<serial_A> 与 <serial_B> 双机）；建议保持 `unverified`（§12）以便其它设备复验** | Phase 1 注册返回 `NOT_IMPLEMENTED`；Phase 2 探针路径**已证可行**：plane 63→crtc 132→fb_id 59→`GETFB`→`PRIME_HANDLE_TO_FD`→`mmap`，1080×2400×4=10,444,800 B，内存序 `RGBX8888`=R,G,B,X（`probe.frame_layout=rgbx`，旧 BGRX 假设会把蓝/红图标读成橙/蓝——见 §R5 修订）/`pitch=4352`，拉回 `probes/color_mix4.png`、`color_15ultra.png` 目视确认为 **Skyward TWRP 界面且颜色与真机一致**；**每次截图须重枚举 fb_id + 有限重试**（TWRP 持续重提交）；`/dev/dri/card0` 的 `read()` 阻塞，唯一读回=mmap PRIME fd；需 `CAP_SYS_ADMIN`（recovery `su` 具备）；读不回**必须** `UNSUPPORTED`（**绝不**返回全黑/空白图冒充成功）；**新通道（skyward_capture）**：Skyward 系 recovery 的 `recovery` 二进制**内置** `capture` 子命令（`recovery capture [--count N] [--interval MS] [--card PATH] <OUT>`，输出 raw RGBA `cap-000.rgba` 起递增、无文件头/无行 padding），已真机验证（`<serial_A>` 1080×2400、10368000 B，stdout 自报 `cap-000.rgba 1080x2400 in 48 ms`，见 `probes/skyward_capture_findings.md`）；`recovery.capture.mode` 配置驱动：`auto`（先探测 `--help` 的 exit 0 + stdout 含 `cap-`，可用则走该通道、否则回退 DRM 探针）/`skyward_capture`（强制，不可用→`TOOL_MISSING`）/`drm_probe`（强制探针）；尺寸**从 stdout 解析**，绝不硬编码；帧落 `/tmp`（recovery 态 `/sdcard` 未挂载不可写）；**argv[0] 加固**：检测/执行一律经 `/tmp` 软链（软链基名不落 `{recovery, 7za, avbctl, resetprop, unzip, zstd}`，命中→`INVALID_ARG`；`recovery` 进服务分支弄黑界面、其余 5 个进安装脚本分支，均绕过 clap）；capture 输出目录写法由 `recovery.capture.output_style` 决定：`positional`（`<OUT>` 位置参数，MIX4 `skyward 0.6.1` 实测）/`flag`（`--out <DIR>` 标志，另一 Skyward 构建报告，**未真机验证**），非法→`INVALID_ARG`；替代：TWRP GUI 手动截图、`logs_screenshot`（system 域） |
 
 > **§R5 修订（帧通道内存序，`frame_layout`）**：recovery 帧缓冲在设备内存中按 **R,G,B,X** 存储
 > （Qualcomm msm_drm/DPU scanout），旧假设按 B,G,R,X（XRGB8888 惯例）读会导致 **R↔B 对调**

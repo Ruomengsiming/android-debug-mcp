@@ -713,6 +713,79 @@ class TestSkywardCapture(unittest.TestCase):
             fastboot._skyward_ensure_link(ctx, "S1", "/system/bin/recovery", "/tmp/recovery")
         self.assertEqual(cm.exception.code, ErrorCode.INVALID_ARG)
 
+    def test_link_name_reserved_install_names_rejected(self):
+        """5 个安装脚本名（argv[0] 分派拦截）各自被拒；`/tmp/<name>` 全路径解析基名也拒。"""
+        for name in ("7za", "avbctl", "resetprop", "unzip", "zstd"):
+            with self.subTest(name=name):
+                ctx = make_ctx(cfg=FakeConfig(**{"recovery.capture.link_name": f"/tmp/{name}"}))
+                with self.assertRaises(MCPError) as cm:
+                    fastboot._skyward_ensure_link(ctx, "S1", "/system/bin/recovery", f"/tmp/{name}")
+                self.assertEqual(cm.exception.code, ErrorCode.INVALID_ARG)
+                # hint 列出全部 6 个拦截名（recovery + 5 个安装脚本名）。
+                for n in ("recovery", name):
+                    self.assertIn(n, cm.exception.hint)
+
+    def test_link_name_safe_basename_passes(self):
+        """安全基名（.adm_skyward）不被拒：守卫通过后执行 `ln -sf`（argv 数组，不拼 shell 串）。"""
+        t = FakeTransport(mode="recovery", run_results=[ExecResult(0, "", "")])
+        ctx = make_ctx(transport=t)
+        ok = fastboot._skyward_ensure_link(ctx, "S1", "/system/bin/recovery", "/tmp/.adm_skyward")
+        self.assertTrue(ok)
+        self.assertEqual(
+            t.calls[0][1],
+            ["-s", "S1", "shell", "ln", "-sf", "/system/bin/recovery", "/tmp/.adm_skyward"],
+        )
+
+    # ---- output_style：positional（默认）与 flag 的 argv 形态 / 非法值 ----
+
+    def test_output_style_default_positional(self):
+        """output_style 默认 `positional`（<OUT> 作位置参数，MIX4 0.6.1 构建实测）。"""
+        cfg = fastboot._skyward_capture_config(make_ctx())
+        self.assertEqual(cfg["output_style"], "positional")
+
+    def _capture_argv(self, t):
+        """提取经软链跑的 capture 调用 argv（`shell` 之后的部分），未找到则失败。"""
+        for c in t.calls:
+            if (c[0] == "run_adb" and len(c[1]) >= 6
+                    and c[1][3] == "/tmp/.adm_skyward" and c[1][4] == "capture"):
+                return c[1][3:]
+        self.fail("未找到经软链的 capture 调用")
+
+    def test_output_style_positional_argv(self):
+        """positional（默认）：`<link> capture --count 1 <OUT>`，<OUT> 为位置参数（数组断言）。"""
+        t = self._full_transport()
+        ctx = make_ctx(transport=t)
+        result = fastboot._skyward_screenshot(ctx, "S1", None, None)
+        self.assertEqual(result["channel"], "skyward_capture")
+        argv = self._capture_argv(t)
+        self.assertEqual(argv[:4], ["/tmp/.adm_skyward", "capture", "--count", "1"])
+        self.assertEqual(len(argv), 5)
+        self.assertRegex(argv[4], r"^/tmp/\.adm_sky_cap_[0-9a-f]{8}$")
+
+    def test_output_style_flag_argv(self):
+        """flag：`<link> capture --out <DIR> --count 1`（另一 Skyward 构建报告；未真机验证）。"""
+        t = self._full_transport()
+        ctx = make_ctx(transport=t, cfg=FakeConfig(**{"recovery.capture.output_style": "flag"}))
+        result = fastboot._skyward_screenshot(ctx, "S1", None, None)
+        self.assertEqual(result["channel"], "skyward_capture")
+        argv = self._capture_argv(t)
+        self.assertEqual(argv[:2], ["/tmp/.adm_skyward", "capture"])
+        self.assertEqual(argv[2], "--out")
+        self.assertRegex(argv[3], r"^/tmp/\.adm_sky_cap_[0-9a-f]{8}$")
+        self.assertEqual(argv[4:], ["--count", "1"])
+        self.assertEqual(len(argv), 6)
+        # 尺寸/文件名仍从 stdout 解析（不因 flag 形态硬编码）。
+        self.assertEqual((result["width"], result["height"]), (SKY_W, SKY_H))
+
+    def test_output_style_invalid_rejected(self):
+        """output_style 非法 → INVALID_ARG（不新增错误码）；校验失败前不做任何 adb 调用。"""
+        t = FakeTransport(mode="recovery")
+        ctx = make_ctx(transport=t, cfg=FakeConfig(**{"recovery.capture.output_style": "nonsense"}))
+        with self.assertRaises(MCPError) as cm:
+            fastboot._skyward_screenshot(ctx, "S1", None, None)
+        self.assertEqual(cm.exception.code, ErrorCode.INVALID_ARG)
+        self.assertEqual(t.calls, [])
+
     # ---- ③⑤ 分派：auto 可用→skyward、不可用→drm、drm_probe 强制、非法 ----
 
     def test_auto_mode_available_uses_skyward(self):

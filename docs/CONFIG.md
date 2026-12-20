@@ -20,7 +20,7 @@
   `state.probe.require_known`、`transport.shell_hard_cap_ms`、`security.deny_rm_rf_root`、
   `state.probe.sideload` —— 这些键在 `config.py` 的 `_NOT_MODIFIABLE` 集合中，`set_policy` 拒绝修改。
 
-## 2. 键参考（全部 57 个键）
+## 2. 键参考（全部 58 个键）
 
 ### 2.1 主机工具路径（§4.5）
 
@@ -107,7 +107,8 @@
 | `recovery.capture.subcommand` | `capture` | 是 | 子命令名。检测法 = 先 `ln -sf` 确保 `/tmp` 软链、再运行 `<link_name> <subcommand> --help`：退出码 0 且 stdout 含 `frame_prefix` 即可用（子命令不存在时退出码非 0，真机为 2）。不硬编码设备型号/名称，纯行为探测 |
 | `recovery.capture.frame_prefix` | `cap-` | 是 | 帧落盘文件名前缀（`cap-000.rgba` 起递增）。用于**检测**（stdout 是否含此前缀）与**从 capture 自报 stdout 解析实际落盘文件名与尺寸**（绝不硬编码尺寸） |
 | `recovery.capture.remote_dir` | `/tmp/.adm_sky_cap` | 是 | 帧输出目录前缀；实际目录 = `remote_dir + "_" + uuid4 前 8 位`（每次唯一，避免与旧帧冲突/覆盖）。recovery 态 `/sdcard` 未挂载、不可写，必须落 `/tmp`（tmpfs，恒可用） |
-| `recovery.capture.link_name` | `/tmp/.adm_skyward` | 是 | 设备侧软链路径：检测/执行一律经此软链调 `binary`（`ln -sf` 幂等重建，无则创建/有则覆盖；清理不删，留 `/tmp` 供复用）。**argv[0] 加固**：Skyward 某些构建的 `main.rs` 按 argv[0] 分派——进程名文件名 == `recovery` 时无论什么参数都直接进服务分支（跑 UI、设面板模式→atomic commit），会弄黑 recovery 界面且 clap 不执行；故软链**基名必须 ≠ `recovery`**（此处 `.adm_skyward`），使进程名永不为 recovery；真机验证：`/tmp/.adm_skyward capture --count 1 <dir>` 正常 exit 0 |
+| `recovery.capture.link_name` | `/tmp/.adm_skyward` | 是 | 设备侧软链路径：检测/执行一律经此软链调 `binary`（`ln -sf` 幂等重建，无则创建/有则覆盖；清理不删，留 `/tmp` 供复用）。**argv[0] 加固**：Skyward 某些构建的 `main.rs` 在 clap 之前按 argv[0] 分派——进程名基名命中集合 `{recovery, 7za, avbctl, resetprop, unzip, zstd}` 即绕过 clap：`recovery` 直接进服务分支（跑 UI、设面板模式→atomic commit，弄黑 recovery 界面且 clap 不执行）、其余 5 个（安装脚本用的辅助工具名）进安装脚本分支；故软链**基名必须不落该集合**（此处 `.adm_skyward`），使进程名永不被拦截；真机验证：`/tmp/.adm_skyward capture --count 1 <dir>` 正常 exit 0；软链基名命中集合 → `INVALID_ARG` |
+| `recovery.capture.output_style` | `positional` | 是 | capture 输出目录的写法（argv 形态）：`positional` = `<OUT>` 作位置参数，即 `<link> capture --count 1 <DIR>`（MIX4 `skyward 0.6.1` 构建实测：`Usage: recovery capture [OPTIONS] <OUT>`）；`flag` = 作 `--out <DIR>` 标志，即 `<link> capture --out <DIR> --count 1`（另一 Skyward 构建报告 `--out/--count/--interval/--card`；**未真机验证**，该设备当时被占用）。解析/返回逻辑不变（尺寸与文件名仍从 stdout 解析）。取值非法 → `INVALID_ARG` |
 
 ## 3. 示例自定义 TOML
 
