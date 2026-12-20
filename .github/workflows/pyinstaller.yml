@@ -7,6 +7,10 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# 仓库默认 GITHUB_TOKEN 为 Contents: read；附 Release 需 write（同 release.yml）。
+permissions:
+  contents: write
+
 jobs:
   build:
     strategy:
