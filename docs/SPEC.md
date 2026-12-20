@@ -441,6 +441,12 @@
 
 ### 2.6 `net`（接口/路由/DNS、真实连通性验证、抓包启停）
 
+> **recovery 域联网限制**：`net_*` 在 `recovery` 域执行时**依赖该 recovery 本身是否支持并建立了网络，不是通用能力**。
+> 只有**支持联网的 recovery**（如 Skyward recovery 会拉起 `wlan0` 并取得 `192.168.128.x` 地址）才有接口/路由/DNS 可读、可做真实连通性验证；
+> **AOSP 原生 recovery 通常无网络栈**（`wlan0` 未拉起、无默认路由），此时 `net_*` 返回空接口表/无默认路由，`net_verify` 因
+> 「被测接口无地址或无唯一默认路由」失败——属**设备侧能力限制，非工具缺陷**。
+> 可用判据：`StateSnapshot.network`（§5.1）是否含非空 `ifaces`/`defaultRoutes`。系统域不受此限。
+
 #### `net_interfaces`
 - **用途**：接口列表（`/sys/class/net` + `operstate` + 统计）。
 - **参数**：`iface`（string，`?`）。
@@ -909,6 +915,10 @@ StateSnapshot {
   probedAt:    timestamp, staleAfterMs: int
 }
 ```
+
+> **`network` 字段的 recovery 限制**：`network.ifaces`/`defaultRoutes`/`wifiIface` 在 `recovery` 域**只在支持联网的 recovery 下才非空**
+> （Skyward recovery 拉起 `wlan0` 得 `192.168.128.x` 地址；实测见 `probes/skyward_capture_findings.md`）；
+> AOSP 原生 recovery 无网络栈 → 字段为空，此时 `net_*`（§2.6）不可用，属**设备侧能力限制**。系统域始终有接口/路由。
 
 ### 5.2 模式判定（recovery / system / fastboot / edl / sideload / unknown）
 

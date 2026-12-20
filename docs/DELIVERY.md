@@ -10,7 +10,7 @@
 | 项 | 值 |
 |---|---|
 | 包名 | `android-debug-mcp`（`src/` 布局，可 `pip install -e .`） |
-| 版本 | 0.1.0 |
+| 版本 | 0.2.0 |
 | 运行时 | Python ≥ 3.11，**零第三方运行时依赖** |
 | 入口点 | `android-debug-mcp = android_debug_mcp.server:main` |
 | 形态 | MCP **stdio**（`initialize / tools/list / tools/call`） |
@@ -116,7 +116,7 @@ OK
 ### 4.4 冒烟输出摘要
 
 ```
-[PASS] initialize serverInfo | {'name': 'android-debug-mcp', 'version': '0.1.0'}
+[PASS] initialize serverInfo | {'name': 'android-debug-mcp', 'version': '0.2.0'}
 [PASS] initialize protocolVersion
 [PASS] tools/list count | count=53 expected=53
 [PASS] tools/list levels | {'L2': 13, 'L0': 31, 'L3': 1, 'L4': 3, 'L1': 5}
@@ -259,7 +259,7 @@ python -m android_debug_mcp.server
 
 ```
 IMPORT_OK <REPO_ROOT>\src\android_debug_mcp\__init__.py
-INIT_OK {'name': 'android-debug-mcp', 'version': '0.1.0'}   # 从 C:\ 启动
+INIT_OK {'name': 'android-debug-mcp', 'version': '0.2.0'}   # 从 C:\ 启动
 TOOLS 53
 ```
 

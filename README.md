@@ -74,7 +74,7 @@ python -m android_debug_mcp.server
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}
 // ← 响应
 {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},
-  "serverInfo":{"name":"android-debug-mcp","version":"0.1.0"}}}
+  "serverInfo":{"name":"android-debug-mcp","version":"0.2.0"}}}
 ```
 
 ### 第 2 步：列出工具 `tools/list`
