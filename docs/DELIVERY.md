@@ -238,7 +238,7 @@ raw 非 PNG/JPEG、首字节 `F3F3F3FF`（R,G,B,A 且 A=FF，与 `rgbx` 布局�
 ### 6.2 安装命令
 
 ```powershell
-pip install -e I:\MiMo\android-debug-mcp
+pip install -e <REPO_ROOT>
 ```
 
 ### 6.3 全局生效验证（跨会话/工程）
@@ -257,7 +257,7 @@ python -m android_debug_mcp.server
 ### 6.4 安装验证输出
 
 ```
-IMPORT_OK I:\MiMo\android-debug-mcp\src\android_debug_mcp\__init__.py
+IMPORT_OK <REPO_ROOT>\src\android_debug_mcp\__init__.py
 INIT_OK {'name': 'android-debug-mcp', 'version': '0.1.0'}   # 从 C:\ 启动
 TOOLS 53
 ```
@@ -291,4 +291,4 @@ TOOLS 53
 - 无硬编码项目事实（serial / odin / model / 接口 / QMI 端口名），全部动态发现。
 - 业务层不自动重试；`net.counter_is_evidence=false`。
 - 零第三方运行时依赖。
-- 未修改 `I:\MiMo\mix4-twrp`；未做 git 操作。
+- 未修改 `<TWRP_REPO>`；未做 git 操作。

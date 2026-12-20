@@ -10,11 +10,14 @@ blue/red icons must NOT come out as orange/blue, so the channels are stored
 R first, not B first. Row padding is stripped; channels are kept as RGB for PNG.
 """
 
+import os
+
 import numpy as np
 from PIL import Image
 
-SRC = r"I:\MiMo\android-debug-mcp\probes\frame.raw"
-DST = r"I:\MiMo\android-debug-mcp\probes\frame.png"
+_HERE = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.join(_HERE, "frame.raw")
+DST = os.path.join(_HERE, "frame.png")
 
 WIDTH, HEIGHT, PITCH, BPP = 1080, 2400, 4352, 32
 ROW_BYTES = WIDTH * (BPP // 8)

@@ -7,7 +7,7 @@
 > 并判断「什么情况下它应当拒绝」。所有「应当拒绝」的判定依据、错误码、默认策略、目录布局、
 > 测试用例、交付物全部写全。
 >
-> **规则来源**：本规格从只读规则库 `RULES_CATALOG.md`（`I:\MiMo\mix4-twrp\mcp-design\`）提炼**通用规则**；
+> **规则来源**：本规格从只读规则库 `RULES_CATALOG.md`（`<RULES_REPO>\mcp-design\`）提炼**通用规则**；
 > 该规则库中的**设备/蜂窝专属事实**（如 QMI 端口、PS attach 门控、odins 的 `/sbin` 缺失）只作为
 > **配置默认值或故障排查示例**，**不得写进产品逻辑**；蜂窝专属的未解项只放「附录 A：本项目历史证据
 > （不可移植）」。
@@ -1436,7 +1436,7 @@ android-debug-mcp/
       "type": "stdio",
       "command": "uvx",
       "args": ["android-debug-mcp"],
-      "env": { "ANDROID_DEBUG_MCP_CONFIG": "/etc/android-debug-mcp/defaults.toml" }
+      "env": { "ADM_CONFIG_PATH": "<REPO_ROOT>/config/defaults.toml" }
     }
   }
 }

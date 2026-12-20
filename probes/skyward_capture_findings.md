@@ -2,7 +2,7 @@
 
 - 目标设备：Mi MIX4，Skyward recovery，`adb devices -l` 显示状态 `recovery`
 - serial 已按约定去敏化为 `<serial_A>`（排查时使用了设备的真实 serial，本文件及所有代码/文档/证据中一律不出现真实 serial）
-- adb：`C:\adb\adb.exe`，PowerShell 5.1（不用 `&&`；所有 adb shell 字符串用单引号包裹）
+- adb：`<ADB>`，PowerShell 5.1（不用 `&&`；所有 adb shell 字符串用单引号包裹）
 - 性质：阶段 A 只读枚举 + 阶段 B 一次授权验证截图；**未做任何代码改动**
 
 ---
@@ -23,7 +23,7 @@
 
 ### A1. 目录枚举（找名字含 screencap|capture|snapshot|screen|shot|fb|dump|grab）
 
-命令：`& "C:\adb\adb.exe" -s <serial_A> shell 'ls /system/bin /system/xbin /sbin /tmp /vendor/bin 2>/dev/null'`
+命令：`& "<ADB>" -s <serial_A> shell 'ls /system/bin /system/xbin /sbin /tmp /vendor/bin 2>/dev/null'`
 
 `/system/bin` 完整清单（按字母序；其中**无 `screencap`、无 `input`、无 `snapshot`**）：
 
@@ -71,7 +71,7 @@ tap.sh
 
 ### A2. `which` 与可执行性判定
 
-命令：`& "C:\adb\adb.exe" -s <serial_A> shell 'which screencap capture screenshot snapshot screen shot 2>/dev/null'`
+命令：`& "<ADB>" -s <serial_A> shell 'which screencap capture screenshot snapshot screen shot 2>/dev/null'`
 
 输出：**空**（只有我加的 `---which-done---` 分隔符）。
 → 确认 **`screencap` / `input` / `screenshot` / `snapshot` 等均不存在**，与已知前提一致。
@@ -91,7 +91,7 @@ EXEC
 
 ### A3. fbdev 枚举 — **不存在**
 
-命令：`& "C:\adb\adb.exe" -s <serial_A> shell 'ls -l /dev/fb0 /dev/graphics/fb0 2>/dev/null; ls /sys/class/graphics/ 2>/dev/null; cat /sys/class/graphics/fb0/* 2>/dev/null | head -20'`
+命令：`& "<ADB>" -s <serial_A> shell 'ls -l /dev/fb0 /dev/graphics/fb0 2>/dev/null; ls /sys/class/graphics/ 2>/dev/null; cat /sys/class/graphics/fb0/* 2>/dev/null | head -20'`
 
 输出：**三项全空。**
 
@@ -134,7 +134,7 @@ drwxrwxrwt 33 root root     1140 1971-02-09 00:19 ..
 
 ### A6. `/system/bin/recovery --help` — 找到 `capture` 子命令
 
-命令：`& "C:\adb\adb.exe" -s <serial_A> shell '/system/bin/recovery --help 2>&1 | head -30'`
+命令：`& "<ADB>" -s <serial_A> shell '/system/bin/recovery --help 2>&1 | head -30'`
 
 相关行（原文）：
 
@@ -249,7 +249,7 @@ root  628  2      0      0 [cds_recovery_wor k] 0 I
 命令：
 
 ```
-& "C:\adb\adb.exe" -s <serial_A> shell '/system/bin/recovery capture --count 1 /tmp/sky_cap_test 2>&1; echo "CAPTURE_EXIT=$?"; echo "=== result ==="; ls -la /tmp/sky_cap_test'
+& "<ADB>" -s <serial_A> shell '/system/bin/recovery capture --count 1 /tmp/sky_cap_test 2>&1; echo "CAPTURE_EXIT=$?"; echo "=== result ==="; ls -la /tmp/sky_cap_test'
 ```
 
 真实输出：
@@ -280,7 +280,7 @@ drwxrwxrwt 5 root shell   160 2026-12-20 06:38 ..
 ### B2. pull 与本地校验
 
 ```
-& "C:\adb\adb.exe" -s <serial_A> pull /tmp/sky_cap_test/cap-000.rgba "I:\MiMo\android-debug-mcp\probes\sky_cap_test_cap-000.rgba"
+& "<ADB>" -s <serial_A> pull /tmp/sky_cap_test/cap-000.rgba "<REPO_ROOT>\probes\sky_cap_test_cap-000.rgba"
 ```
 
 真实输出：
@@ -354,7 +354,7 @@ DRM → 帧内存 → 原始 RGBA 的取帧路径，只是把它暴露成了一�
 
 ## 未改动声明
 
-- 无代码改动；未触碰 `I:\MiMo\mix4-twrp`；未改动系统 Python 安装；未 pip install。
+- 无代码改动；未触碰 `<TWRP_REPO>`；未改动系统 Python 安装；未 pip install。
 - 未执行 git init/add/commit/push。
 - 设备侧仅新增 `/tmp/sky_cap_test/cap-000.rgba`（本次授权截图产物，**故意保留作为证据**，未清理）。
-- 本地证据：`I:\MiMo\android-debug-mcp\probes\sky_cap_test_cap-000.rgba`（10368000 字节）。
+- 本地证据：`<REPO_ROOT>\probes\sky_cap_test_cap-000.rgba`（10368000 字节）。

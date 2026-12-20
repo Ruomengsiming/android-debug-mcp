@@ -29,7 +29,7 @@ uvx android-debug-mcp
 ### 1.2 方式二：`python -m`（本地源码直接跑）
 
 ```powershell
-cd I:\MiMo\android-debug-mcp
+cd <REPO_ROOT>            # ← 替换为你的仓库绝对路径
 $env:PYTHONPATH = "$PWD\src"        # 让包在 sys.path 上（未 pip install 时）
 python -m android_debug_mcp.server
 ```
@@ -278,7 +278,7 @@ python -m android_debug_mcp.server
 - 示例：
 
 ```powershell
-$env:ADM_CONFIG_PATH = "I:\MiMo\android-debug-mcp\src\android_debug_mcp\data\defaults.toml"   # 或你的自定义 TOML
+$env:ADM_CONFIG_PATH = "<REPO_ROOT>\src\android_debug_mcp\data\defaults.toml"   # 或你的自定义 TOML
 ```
 
 > `ADM_CONFIG_PATH` 指向的 TOML **覆盖 defaults.toml 的对应键**（未写出的键沿用 `android_debug_mcp/data/defaults.toml`）。
@@ -289,7 +289,7 @@ $env:ADM_CONFIG_PATH = "I:\MiMo\android-debug-mcp\src\android_debug_mcp\data\def
 ## 7. 客户端接入样例
 
 四份配置样例见 `mcp_examples/`（Claude Desktop / Cursor / MiMo / VS Code），格式与 SPEC §15.1 一致，
-含 Windows 示例路径与 `ADM_CONFIG_PATH` 用法：
+路径一律用占位符（`<REPO_ROOT>` 等，替换为你本机绝对路径），不含任何本机真实路径；含 `ADM_CONFIG_PATH` 用法：
 
 | 客户端 | 文件 | 顶层结构 |
 |---|---|---|
