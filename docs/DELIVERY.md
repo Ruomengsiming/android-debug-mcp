@@ -26,7 +26,7 @@
 | 类别 | 路径 | 说明 |
 |---|---|---|
 | 源码 | `src/android_debug_mcp/` | `errors/config/exec/transport/registry/server/state/policy` + `edl_transport.py`、`edl_protocol.py`、`tools/`（53 工具，11 族） |
-| 单元测试 | `tests/unit/` | 308 个，全绿（见 §4.1） |
+| 单元测试 | `tests/unit/` | 315 个，全绿（见 §4.1） |
 | 集成测试 | `tests/integration/test_integration_device.py` | 真机 live 断言（见 §4.2） |
 | 规格 | `docs/SPEC.md` | §2 工具清单 / §3 错误码 / §4 策略 / §5 状态矩阵 / §8 三道闸 / §16 文案 |
 | 配置说明 | `docs/CONFIG.md` | 所有可调项 |
@@ -40,6 +40,7 @@
 | 截图证据 | `probes/color_mix4.png`、`probes/color_15ultra.png` | MIX4（1080×2400）与 15 Ultra（1440×3200）recovery 截图，颜色与真机一致 |
 | 颜色验证脚本 | `probes/color_test.py`、`probes/color_sample.py` | 双机颜色编码实证（走真实工具链 + 像素采样） |
 | 交付文档 | 本文档 | — |
+| 单文件可执行 | `android-debug-mcp.spec`、`.github/workflows/pyinstaller.yml` | 规格 §1.1 三平台单文件；Windows x64 本机构建并冒烟验证（`initialize` + `tools/list`=53，自包含），macOS/Linux 由 CI runner 构建（tag `v*` 触发附 Release） |
 
 ---
 
@@ -83,11 +84,11 @@
 `& $env:MIMO_PYTHON -m unittest discover -s tests/unit`（`-s tests/unit`，不加 `-t .`）：
 
 ```
-Ran 308 tests in 18.008s
+Ran 315 tests in 51.017s
 OK
 ```
 
-覆盖：错误码、红线白名单、策略默认值、状态判别、退避算法、传输层故障白名单、EDL 协议解析、多设备串口解析、帧通道序重排（rgbx/bgrx 双布局 + 非法值 + 配置透传）、`skyward_capture` 通道（stdout 解析 / 检测 / 配置分派 / 错误路径 / 端到端）。
+覆盖：错误码、红线白名单、策略默认值、状态判别、退避算法、传输层故障白名单、EDL 协议解析、多设备串口解析、帧通道序重排（rgbx/bgrx 双布局 + 非法值 + 配置透传）、`skyward_capture` 通道（stdout 解析 / 检测 / 配置分派 / 错误路径 / 端到端）、`output_style` flag 支删除（positional 唯一）。
 
 ### 4.2 集成测试（真机）
 

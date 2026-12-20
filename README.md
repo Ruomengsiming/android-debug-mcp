@@ -43,6 +43,23 @@ python -m android_debug_mcp.server
 - **fastboot**：`fastboot devices` → 需在 `PATH` 或配置 `fastboot_path`。
 - 缺失时返回 `TOOL_MISSING`，`hint` 给出「加入 PATH 或设置配置项」的可执行建议（见 `docs/TROUBLESHOOTING.md`）。
 
+### 1.4 方式三：单文件可执行（可选，无需 Python）
+
+规格 §1.1 的三平台单文件（Windows x64 / macOS arm64+x64 / Linux x86_64+aarch64）由 CI 构建
+（`.github/workflows/pyinstaller.yml`，tag `v*` 发布时自动产出并附到 **GitHub Release**）：
+
+| 平台 | Release 资产名 | 构建 runner |
+|---|---|---|
+| Windows x64 | `android-debug-mcp-windows-x64.exe` | `windows-latest` |
+| macOS x64 | `android-debug-mcp-macos-x64` | `macos-13` |
+| macOS arm64 | `android-debug-mcp-macos-arm64` | `macos-14` |
+| Linux x86_64 | `android-debug-mcp-linux-x86_64` | `ubuntu-latest` |
+| Linux aarch64 | `android-debug-mcp-linux-aarch64` | `ubuntu-24.04-arm` |
+
+- **本机构建**：`pip install pyinstaller && pyinstaller android-debug-mcp.spec`（产物在 `dist/singlefile/`）。
+- **运行**：下载/解压后直接执行二进制（Windows 为 `.exe`，其余为可执行文件），无需 Python、无需安装包；
+  作为 MCP server 时把 `command` 指向该二进制（见 §7 与 `mcp_examples/` 内 `_comment`）。
+
 ---
 
 ## 2. 快速开始（3 步 MCP 握手 · 真实示例）
@@ -302,7 +319,7 @@ $env:ADM_CONFIG_PATH = "<REPO_ROOT>\src\android_debug_mcp\data\defaults.toml"   
 
 ## 8. 测试
 
-- **单元测试**（159 个）：`python -m unittest discover -s tests/unit`（无 pytest，零第三方依赖）。
+- **单元测试**（315 个）：`python -m unittest discover -s tests/unit`（无 pytest，零第三方依赖）。
 - **集成测试**（真机只读）：`python -m unittest discover -s tests/integration`；
   检测到设备才跑，否则 `skip`（不是失败）；只做只读 `device_status`/`device_props`，**不碰写工具**。
 - **错误码/故障排查**：见 `docs/TROUBLESHOOTING.md`。

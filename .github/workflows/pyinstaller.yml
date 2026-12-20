@@ -1,0 +1,89 @@
+name: build-singlefile
+
+# 三平台单文件可执行（规格 §1.1）：Windows x64 / macOS arm64+x64 / Linux x86_64+aarch64。
+# 触发：tag v*（发布时构建并附到 GitHub Release）+ 手动。单测/构建 wheel 走 ci.yml、release.yml。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: android-debug-mcp-windows-x64
+            suffix: ".exe"
+          - os: macos-13
+            artifact: android-debug-mcp-macos-x64
+            suffix: ""
+          - os: macos-14
+            artifact: android-debug-mcp-macos-arm64
+            suffix: ""
+          - os: ubuntu-latest
+            artifact: android-debug-mcp-linux-x86_64
+            suffix: ""
+          - os: ubuntu-24.04-arm
+            artifact: android-debug-mcp-linux-aarch64
+            suffix: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      # 单文件（--onefile）；.spec 负责把 src/android_debug_mcp/data 打包到包内相对位置。
+      - name: Build onefile
+        run: |
+          python -m PyInstaller --noconfirm \
+            --distpath "dist/singlefile/${{ matrix.artifact }}" \
+            android-debug-mcp.spec
+
+      # 二进制改名为平台化文件名，避免同一 Release 内撞名。
+      - name: Rename to platform artifact name
+        shell: bash
+        run: |
+          cd "dist/singlefile/${{ matrix.artifact }}"
+          mv android-debug-mcp* "${{ matrix.artifact }}${{ matrix.suffix }}"
+
+      # 冒烟：initialize + tools/list 握手，证明自包含（data/ 加载成功、协议层可用）。
+      - name: Smoke initialize handshake
+        shell: python
+        run: |
+          import json, queue, subprocess, threading, os
+          exe = os.path.join("dist", "singlefile", "${{ matrix.artifact }}",
+                             "${{ matrix.artifact }}${{ matrix.suffix }}")
+          p = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               text=True, encoding="utf-8", bufsize=0)
+          q = queue.Queue()
+          threading.Thread(target=lambda: [q.put(l) for l in iter(p.stdout.readline, "")], daemon=True).start()
+          p.stdin.write(json.dumps({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})+"\n"); p.stdin.flush()
+          r = json.loads(q.get(timeout=90))
+          assert r["result"]["serverInfo"]["name"] == "android-debug-mcp", r
+          p.stdin.write(json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})+"\n"); p.stdin.flush()
+          r2 = json.loads(q.get(timeout=90))
+          n = len(r2["result"]["tools"])
+          assert n == 53, f"tools count {n}"
+          p.stdin.close(); p.terminate(); p.wait(timeout=20)
+          print(f"OK {os.path.basename(exe)} initialize+tools/list({n})")
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/singlefile/${{ matrix.artifact }}/
+          if-no-files-found: error
+
+      - name: Attach to GitHub Release (tag 触发)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/singlefile/${{ matrix.artifact }}/*
+          fail_on_unmatched_files: true
