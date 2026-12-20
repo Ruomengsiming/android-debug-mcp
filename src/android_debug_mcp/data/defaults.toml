@@ -114,14 +114,6 @@ remote_dir = "/tmp/.adm_sky_cap"
 # **基名不得命中该集合**（此处 `.adm_skyward`），使进程名永不被拦截；
 # 真机验证：`/tmp/.adm_skyward capture --count 1 <dir>` 正常 exit 0。
 link_name = "/tmp/.adm_skyward"
-# capture 输出目录的写法（argv 形态）：
-#   positional = 输出目录作位置参数 `<OUT>`，即 `<link> capture --count 1 <DIR>`
-#                （MIX4 `skyward 0.6.1` 构建实测：`Usage: recovery capture [OPTIONS] <OUT>`）。
-#   flag       = 输出目录作 `--out <DIR>` 标志，即 `<link> capture --out <DIR> --count 1`
-#                （另一 Skyward 构建报告 `--out/--count/--interval/--card`；**未真机验证**，
-#                  该设备当时被占用）。
-# 取值非法 → INVALID_ARG。
-output_style = "positional"
 
 # ---- §4.7 recovery 域触摸注入（§2.8 recovery_input）----
 [recovery.input]

@@ -13,8 +13,9 @@
   `skyward_capture` 通道做 **argv[0] 加固**：检测/执行一律改走 `/tmp` 软链（`recovery.capture.link_name`，
   `ln -sf` 幂等），使进程名基名不落拦截集合 {recovery, 7za, avbctl, resetprop, unzip, zstd}
   （Skyward 某些构建的 main.rs 在 clap 前按 argv[0] 分派：`recovery` 直接进服务分支把 recovery
-  界面弄黑且 clap 不执行，其余 5 个进安装脚本分支）；capture 输出目录写法由
-  `recovery.capture.output_style`（positional|flag）决定；
+  界面弄黑且 clap 不执行，其余 5 个进安装脚本分支）；capture 输出目录为**位置参数**形态
+  （`recovery capture [OPTIONS] <OUT>`，MIX4 `skyward 0.6.1` 构建实测；无 `--out`/flag 形态，
+  对端 Rust 源码确认 `out` 为位置参数）。
   L0 只读；标 **unverified**（§12 泛化）。
 """
 
@@ -615,36 +616,18 @@ def _probe_screenshot(ctx: Any, serial: str, pull_local: Optional[str], max_widt
 # 绕过 capture 子命令，造成通道不可用甚至弄黑界面。故软链基名命中集合即视为配置错误（INVALID_ARG）。
 _SKYWARD_RESERVED_BASENAMES = ("recovery", "7za", "avbctl", "resetprop", "unzip", "zstd")
 
-# capture 输出目录的两种写法：
-#   positional = `<OUT>` 作位置参数（MIX4 `skyward 0.6.1` 构建实测：`Usage: recovery capture [OPTIONS] <OUT>`）
-#   flag       = 作 `--out <DIR>` 标志（另一 Skyward 构建报告：`--out/--count/--interval/--card`；**未真机验证**）
-_SKYWARD_OUTPUT_STYLES = ("positional", "flag")
-
-
 def _skyward_capture_config(ctx: Any) -> Dict[str, str]:
     """读取 skyward_capture 通道配置（一律经 get_policy，绝不写字面量）。
 
-    `output_style` 取值非法 → 配置错误（`INVALID_ARG`，不新增错误码）：两种写法都只影响
-    capture argv 的形态，解析/返回逻辑不变。
+    输出目录固定为**位置参数**形态（`recovery capture [OPTIONS] <OUT>`，MIX4 `skyward 0.6.1`
+    构建实测；对端 Rust 源码确认 `out` 为位置参数，无 `--out`/flag 形态）。
     """
-    output_style = str(ctx.config.get_policy("recovery.capture.output_style")).strip().lower()
-    if output_style not in _SKYWARD_OUTPUT_STYLES:
-        raise MCPError(
-            ErrorCode.INVALID_ARG,
-            f"recovery.capture.output_style 非法: {output_style!r}",
-            hint="配置应为 positional | flag（docs/CONFIG.md）；flag 形态未真机验证",
-            evidence={"tool": "recovery_screenshot", "outputStyle": output_style,
-                      "allowed": list(_SKYWARD_OUTPUT_STYLES)},
-            level="L0",
-            actionable="blocker",
-        )
     return {
         "binary": str(ctx.config.get_policy("recovery.capture.binary")),
         "subcommand": str(ctx.config.get_policy("recovery.capture.subcommand")),
         "frame_prefix": str(ctx.config.get_policy("recovery.capture.frame_prefix")),
         "remote_dir": str(ctx.config.get_policy("recovery.capture.remote_dir")).rstrip("/"),
         "link_name": str(ctx.config.get_policy("recovery.capture.link_name")),
-        "output_style": output_style,
     }
 
 
@@ -734,9 +717,9 @@ def _skyward_screenshot(ctx: Any, serial: str, pull_local: Optional[str],
                         max_width: Optional[int]) -> Dict[str, Any]:
     """recovery 域：设备侧 recovery 二进制内置帧缓冲截图通道（raw RGBA → PNG）。
 
-    调用签名按 `recovery.capture.output_style` 二选一：`positional`（MIX4 0.6.1 实测）为
-    `recovery capture [--count N] [--interval MS] [--card PATH] <OUT>`（`<OUT>` 位置参数）；
-    `flag`（另一 Skyward 构建报告，未真机验证）为 `recovery capture --out <DIR> [--count N] ...`。
+    调用签名固定为**位置参数**形态 `recovery capture [--count N] [--interval MS] [--card PATH] <OUT>`
+    （`<OUT>` 位置参数；MIX4 `skyward 0.6.1` 构建实测 `Usage: recovery capture [OPTIONS] <OUT>`，
+    对端 Rust 源码确认 `out` 为位置参数，无 `--out`/flag 形态）。
     `<OUT>` 是输出**目录**（recovery 态 `/sdcard` 未挂载、不可写，故落 `/tmp`）。帧为 **raw RGBA、
     无文件头、无行 padding**（`pitch = width*4`）。尺寸**从 capture 自报的 stdout 解析**
     （不硬编码 1080x2400）；解析失败 → `UNSUPPORTED`，绝不编造。像素通道序沿用
@@ -772,12 +755,8 @@ def _skyward_screenshot(ctx: Any, serial: str, pull_local: Optional[str],
             level="L0",
             actionable="retryable",
         )
-    if cfg["output_style"] == "flag":
-        # `--out <DIR>` 标志形态（另一 Skyward 构建报告；未真机验证）。
-        argv = [cfg["link_name"], cfg["subcommand"], "--out", out_dir, "--count", "1"]
-    else:
-        # `<OUT>` 位置参数形态（MIX4 `skyward 0.6.1` 构建实测）。
-        argv = [cfg["link_name"], cfg["subcommand"], "--count", "1", out_dir]
+    # `<OUT>` 位置参数形态（MIX4 `skyward 0.6.1` 构建实测；无 flag/`--out` 形态）。
+    argv = [cfg["link_name"], cfg["subcommand"], "--count", "1", out_dir]
     res = run_shell(ctx, serial, *argv, timeout_ms=None)
     if res.exit_code != 0:
         raise MCPError(

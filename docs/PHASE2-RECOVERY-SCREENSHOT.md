@@ -220,7 +220,7 @@ Machine:  AArch64
 | 项 | 结果 |
 |---|---|
 | 二进制 | `/system/bin/recovery`（11369160 B，`skyward 0.6.1`，常驻 PID，PPID 1） |
-| 子命令签名 | `recovery capture [--count N] [--interval MS] [--card PATH] <OUT>`（`<OUT>` 位置参数，MIX4 `skyward 0.6.1` 实测）；另一 Skyward 构建报告输出目录作 `--out <DIR>` 标志（**未真机验证**），由 `recovery.capture.output_style`（`positional|flag`）决定 |
+| 子命令签名 | `recovery capture [--count N] [--interval MS] [--card PATH] <OUT>`（`<OUT>` 位置参数，MIX4 `skyward 0.6.1` 实测 `Usage: recovery capture [OPTIONS] <OUT>`；对端 Rust 源码确认 `out` 为位置参数，**无 `--out`/flag 形态**） |
 | 参数含义 | `<OUT>`=输出**目录**；`--count` 默认 1；`--interval` 默认 100ms；`--card` 默认 `/dev/dri/card0` |
 | 后端 | **DRM/KMS**（`/dev/dri/card0`、`renderD128`）；**fbdev 不存在**（无 `/dev/fb0`、无 `/sys/class/graphics/*`） |
 | 输出格式 | **raw RGBA**，文件名 `cap-000.rgba` 起递增；**无 PNG/JPEG 封装、无文件头、无行 padding** |
@@ -242,10 +242,9 @@ Machine:  AArch64
   入口）；软链基名命中该集合 → `INVALID_ARG`（配置错，不静默分派）。真机验证：直接调
   `/system/bin/recovery` 与软链 `.adm_skyward capture --count 1 /tmp/v_link` 均正常（exit 0、同字节数），
   软链在**所有**构建下都安全。
-- **capture argv 形态**：按 `recovery.capture.output_style`（`positional|flag`，默认 `positional`）二选一：
-  `positional` 为 `<link> capture --count 1 <DIR>`（`<OUT>` 位置参数，MIX4 0.6.1 实测）；`flag` 为
-  `<link> capture --out <DIR> --count 1`（另一 Skyward 构建报告；**未真机验证**）。解析/返回逻辑不变，
-  尺寸与文件名仍从 stdout 正则解析，绝不硬编码；`output_style` 非法 → `INVALID_ARG`。
+- **capture argv 形态**：固定为**位置参数**形态 `<link> capture --count 1 <DIR>`（`<OUT>` 位置参数，
+  MIX4 0.6.1 实测 `Usage: recovery capture [OPTIONS] <OUT>`；对端 Rust 源码确认 `out` 为位置参数，
+  **无 `--out`/flag 形态**）。解析/返回逻辑不变，尺寸与文件名仍从 stdout 正则解析，绝不硬编码。
 - 每次用**唯一输出目录**（`remote_dir + "_" + uuid4 前 8 位`），避免与旧帧冲突/覆盖；帧尺寸
   **从 capture 自报的 stdout 解析**（`<OUT>/cap-000.rgba 1080x2400 in <ms> ms`），**绝不硬编码**；
   解析不到 → `UNSUPPORTED`（不编造尺寸）。
