@@ -1,0 +1,318 @@
+"""device 工具族（§2.1）：device_status / device_list / device_props / device_partitions / device_mounts / device_serial_check。
+
+全部 L0 只读；readOnlyHint=true。只读探测（getprop / /proc / mountinfo），不触发 /data 写探针。
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List
+
+from ..errors import ErrorCode, MCPError
+from ..registry import Tool, ToolRegistry
+from ._common import (
+    ANNOT_READ,
+    SERIAL_ARG,
+    arg_bool,
+    arg_str,
+    read_only_snapshot,
+    run_shell,
+    host_tool,
+    state_mgr,
+)
+
+_BLOCK_DEVICE_PREFIXES = ("mmcblk", "sda", "sdb", "sdc", "sdd", "nvme", "vda", "loop", "zram")
+_SLOT_VALUES = ("_a", "_b")
+_FASTBOOT_PARTITIONS = ("boot", "recovery", "system", "vendor", "dtbo", "userdata", "cache", "persist")
+
+
+def register(registry: ToolRegistry) -> None:
+    registry.register(
+        Tool(
+            name="device_status",
+            description="返回设备状态快照（§5.1），供所有工具与客户端使用；写操作闸一以此为准。",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "refresh": {"type": "boolean", "description": "true=强制重跑越过缓存"},
+                    "serial": SERIAL_ARG,
+                },
+                "additionalProperties": False,
+            },
+            annotations=dict(ANNOT_READ),
+            risk_level="L0",
+            handler=device_status,
+        )
+    )
+    registry.register(
+        Tool(
+            name="device_list",
+            description="`adb devices -l` 枚举全部设备（含 offline/unauthorized/offline 状态），并给出目标选择信息（targetSerial/ambiguous）。",
+            input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            annotations=dict(ANNOT_READ),
+            risk_level="L0",
+            handler=device_list,
+        )
+    )
+    registry.register(
+        Tool(
+            name="device_props",
+            description="读 getprop（过滤）。不依赖 su；recovery 也读得到 ro.*。",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "正则过滤 key；缺省全部"},
+                    "keys": {"type": "array", "items": {"type": "string"}, "description": "精确 key 列表，与 pattern 互斥"},
+                    "serial": SERIAL_ARG,
+                },
+                "additionalProperties": False,
+            },
+            annotations=dict(ANNOT_READ),
+            risk_level="L0",
+            handler=device_props,
+        )
+    )
+    registry.register(
+        Tool(
+            name="device_partitions",
+            description="枚举分区表。优先 /proc/partitions + getprop ro.boot.slot_suffix；fastboot 域用 fastboot getvar partition-type。",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "refresh": {"type": "boolean", "description": "true=强制重跑越过缓存"},
+                    "serial": SERIAL_ARG,
+                },
+                "additionalProperties": False,
+            },
+            annotations=dict(ANNOT_READ),
+            risk_level="L0",
+            handler=device_partitions,
+        )
+    )
+    registry.register(
+        Tool(
+            name="device_mounts",
+            description="解析 /proc/self/mountinfo，给出挂载表与 is_mount_point 查询。",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "point": {"type": "string", "description": "只返回该挂载点"},
+                    "serial": SERIAL_ARG,
+                },
+                "additionalProperties": False,
+            },
+            annotations=dict(ANNOT_READ),
+            risk_level="L0",
+            handler=device_mounts,
+        )
+    )
+    registry.register(
+        Tool(
+            name="device_serial_check",
+            description="校验设备 serial 与配置期望一致（device.expected_serial）。",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "expected": {"type": "string", "description": "缺省取配置 device.expected_serial"},
+                    "serial": SERIAL_ARG,
+                },
+                "additionalProperties": False,
+            },
+            annotations=dict(ANNOT_READ),
+            risk_level="L0",
+            handler=device_serial_check,
+        )
+    )
+
+
+def device_list(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
+    """`adb devices -l` 全量枚举 + 目标选择信息（多设备歧义时如实标 ambiguous）。"""
+    return ctx.transport.device_inventory()
+
+
+def device_status(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
+    refresh = arg_bool(params, "refresh", False)
+    serial = arg_str(params, "serial")
+    # refresh=true → 完整状态快照（含设备侧探针：/data 挂载/可写/本地 tmp 就绪）。
+    # 探针为只读（T9：不再做真实写入探活），故 L0 只读工具可安全触发。
+    # refresh=false → 传输层轻量快照（adb devices -l），供高频只读调用。
+    if refresh:
+        state = state_mgr(ctx)
+        if state is not None:
+            return state.snapshot(serial, refresh=True)
+    return read_only_snapshot(ctx, serial)
+
+
+def device_props(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
+    pattern = params.get("pattern")
+    keys = params.get("keys")
+    if pattern is not None and keys is not None:
+        raise MCPError(
+            ErrorCode.INVALID_ARG,
+            "pattern 与 keys 互斥",
+            hint="只传其一；缺省返回全部 getprop",
+            evidence={"pattern": pattern, "keys": keys},
+            level="L0",
+            actionable="blocker",
+        )
+    if pattern is not None and not isinstance(pattern, str):
+        raise MCPError(
+            ErrorCode.INVALID_ARG, "pattern 必须为 string", hint="传正则字符串", level="L0", actionable="blocker"
+        )
+    if keys is not None:
+        if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+            raise MCPError(
+                ErrorCode.INVALID_ARG, "keys 必须为 string[]", hint="传字符串数组", level="L0", actionable="blocker"
+            )
+    serial = arg_str(params, "serial")
+    base = read_only_snapshot(ctx, serial)
+    serial = base["serial"]
+    res = run_shell(ctx, serial, "getprop")
+    props = _parse_getprop(res.stdout)
+    if pattern is not None:
+        try:
+            rx = re.compile(pattern)
+        except re.error as exc:
+            raise MCPError(
+                ErrorCode.INVALID_ARG,
+                f"pattern 非法正则: {exc}",
+                hint="检查正则",
+                evidence={"pattern": pattern},
+                level="L0",
+                actionable="blocker",
+            ) from exc
+        props = {k: v for k, v in props.items() if rx.search(k)}
+    elif keys is not None:
+        props = {k: props[k] for k in keys if k in props}
+    return {"props": props}
+
+
+def device_partitions(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
+    refresh = arg_bool(params, "refresh", False)
+    serial = arg_str(params, "serial")
+    try:
+        base = read_only_snapshot(ctx, serial)
+    except MCPError as exc:
+        if exc.code == ErrorCode.DEVICE_GONE:
+            return _fastboot_partitions(ctx)
+        raise
+    serial = base["serial"]
+    res = run_shell(ctx, serial, "cat", "/proc/partitions")
+    slot_res = run_shell(ctx, serial, "getprop", "ro.boot.slot_suffix")
+    slot = slot_res.stdout.strip()
+    if slot not in _SLOT_VALUES:
+        slot = "unknown"
+    partitions = _parse_partitions(res.stdout, slot)
+    return {"partitions": partitions}
+
+
+def device_mounts(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
+    point = params.get("point")
+    if point is not None and not isinstance(point, str):
+        raise MCPError(
+            ErrorCode.INVALID_ARG, "point 必须为 string", hint="传挂载点路径", level="L0", actionable="blocker"
+        )
+    base = read_only_snapshot(ctx, arg_str(params, "serial"))
+    serial = base["serial"]
+    res = run_shell(ctx, serial, "cat", "/proc/self/mountinfo")
+    mounts = _parse_mountinfo(res.stdout)
+    if point:
+        target = point.rstrip("/")
+        mounts = [m for m in mounts if m["target"].rstrip("/") == target]
+    return {"mounts": mounts}
+
+
+def device_serial_check(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
+    expected = params.get("expected")
+    if expected is None:
+        expected = ctx.config.get_policy("device.expected_serial")
+    if not isinstance(expected, str):
+        raise MCPError(
+            ErrorCode.INVALID_ARG,
+            "expected 必须为 string",
+            hint="传序列号或空串（空=不校验）",
+            evidence={"given": expected},
+            level="L0",
+            actionable="blocker",
+        )
+    serial_arg = arg_str(params, "serial")
+    base = read_only_snapshot(ctx, serial_arg)
+    serial = base.get("serial")
+    if not serial or serial == "unknown":
+        raise MCPError(
+            ErrorCode.STATE_UNKNOWN,
+            "serial 读不到",
+            hint="检查 adb devices -l 是否给出序列号",
+            evidence={"serial": serial},
+            level="L0",
+            actionable="retryable",
+        )
+    match = True if not expected else serial == expected
+    return {"serial": serial, "expected": expected, "match": match}
+
+
+# ---- 解析器 ----
+
+def _parse_getprop(text: str) -> Dict[str, str]:
+    props: Dict[str, str] = {}
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line.startswith("[") and "]:" in line:
+            key, _, rest = line.partition("]:")
+            key = key[1:]
+            value = rest.strip()
+            if value.startswith("["):
+                value = value[1:]
+            if value.endswith("]"):
+                value = value[:-1]
+            props[key] = value
+    return props
+
+
+def _parse_partitions(text: str, slot: str) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        try:
+            blocks = int(parts[2])
+        except ValueError:
+            continue
+        name = parts[3]
+        if not any(name.startswith(p) for p in _BLOCK_DEVICE_PREFIXES):
+            continue
+        out.append({"name": name, "size": blocks * 1024, "slot": slot, "type": "block"})
+    return out
+
+
+def _parse_mountinfo(text: str) -> List[Dict[str, Any]]:
+    mounts: List[Dict[str, Any]] = []
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 6 or "-" not in parts:
+            continue
+        sep = parts.index("-")
+        if sep + 2 >= len(parts):
+            continue
+        target = parts[4]
+        opts = parts[5]
+        fstype = parts[sep + 1]
+        source = parts[sep + 2] if sep + 2 < len(parts) else ""
+        mounts.append(
+            {"source": source, "target": target, "fstype": fstype, "opts": opts, "isMountPoint": True}
+        )
+    return mounts
+
+
+def _fastboot_partitions(ctx: Any) -> Dict[str, Any]:
+    """fastboot 域（adb 不可见）：用 fastboot getvar partition-type 枚举白名单分区。"""
+    fb = host_tool(ctx, "fastboot_path")
+    execmod = ctx.exec
+    out: List[Dict[str, Any]] = []
+    for name in _FASTBOOT_PARTITIONS:
+        res = execmod.run_host([fb, "getvar", f"partition-type:{name}"], timeout_ms=15000)
+        value = res.stdout.strip()
+        if value and not value.lower().startswith(("error", "warning", "not found")):
+            out.append({"name": name, "size": 0, "slot": "unknown", "type": value})
+    return {"partitions": out}

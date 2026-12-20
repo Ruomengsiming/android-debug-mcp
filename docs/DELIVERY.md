@@ -1,0 +1,252 @@
+# 交付文档 — android-debug-mcp
+
+> 通用安卓调试 MCP 服务器。本文档为 **Phase 1 + Phase 2 + 多设备支持** 的合并交付记录。
+> 权威规格：`docs/SPEC.md`。所有「已验证」条目均对应真实工具输出，见对应章节。
+
+---
+
+## 1. 项目概览
+
+| 项 | 值 |
+|---|---|
+| 包名 | `android-debug-mcp`（`src/` 布局，可 `pip install -e .`） |
+| 版本 | 0.1.0 |
+| 运行时 | Python ≥ 3.11，**零第三方运行时依赖** |
+| 入口点 | `android-debug-mcp = android_debug_mcp.server:main` |
+| 形态 | MCP **stdio**（`initialize / tools/list / tools/call`） |
+| 域覆盖 | **四域**：system / fastboot / recovery / 9008-EDL |
+| 安全模型 | L0–L4 分级审批（非单一开关）+ 三道闸（前置条件 / 红线 / 审批） |
+| 工具数 | **53**（L0=31/L1=5/L2=13/L3=1/L4=3） |
+| 错误码 | **27** 个（含 `MULTIPLE_DEVICES`，`actionable=blocker`） |
+
+---
+
+## 2. 交付物清单
+
+| 类别 | 路径 | 说明 |
+|---|---|---|
+| 源码 | `src/android_debug_mcp/` | `errors/config/exec/transport/registry/server/state/policy` + `edl_transport.py`、`edl_protocol.py`、`tools/`（53 工具，11 族） |
+| 单元测试 | `tests/unit/` | 288 个，全绿（见 §4.1） |
+| 集成测试 | `tests/integration/test_integration_device.py` | 真机 live 断言（见 §4.2） |
+| 规格 | `docs/SPEC.md` | §2 工具清单 / §3 错误码 / §4 策略 / §5 状态矩阵 / §8 三道闸 / §16 文案 |
+| 配置说明 | `docs/CONFIG.md` | 所有可调项 |
+| 故障排查 | `docs/TROUBLESHOOTING.md` | 主机侧环境问题（adb/fastboot 缺失、端口漂移等） |
+| 可行性 | `docs/PHASE2-EDL-FEASIBILITY.md` | EDL/9008 传输层可行性 |
+| 截图链路 | `docs/PHASE2-RECOVERY-SCREENSHOT.md` | recovery 域截图（DRM 探针） |
+| MCP 样例 | `mcp_examples/` | `claude_desktop.json` / `cursor_mcp.json` / `mimo_mcp.json` / `vscode_mcp.json` |
+| 默认配置 | `android_debug_mcp/data/defaults.toml` | 传输层 / 探针 / 网络 / 主机路径 |
+| 探针 | `android_debug_mcp/data/probes/drmscreen.c`、`android_debug_mcp/data/probes/drmscreen64` | 静态 arm64 二进制（2,146,544 B），recovery 域 DRM 取帧 |
+| 转换器 | `probes/raw_to_png.py` | raw → PNG |
+| 截图证据 | `probes/color_mix4.png`、`probes/color_15ultra.png` | MIX4（1080×2400）与 15 Ultra（1440×3200）recovery 截图，颜色与真机一致 |
+| 颜色验证脚本 | `probes/color_test.py`、`probes/color_sample.py` | 双机颜色编码实证（走真实工具链 + 像素采样） |
+| 交付文档 | 本文档 | — |
+
+---
+
+## 3. 能力与安全模型
+
+### 3.1 四域覆盖
+
+- **system**：adb 正常态（`shell`、`files`、`logs`、`apps`、`net`、`power`、`device` 族）。
+- **fastboot**：`fastboot devices`、`getvar`、白名单刷写（`boot`/`recovery`/`vbmeta`）、`set_active`、`reboot`。
+- **recovery**：adb 在 recovery 域；`recovery_screenshot`（DRM 探针）、`recovery_sideload`、`recovery_input`（触摸注入，L2）。
+- **9008-EDL**：`edl_detect` 等 7 个工具，独立 USB 传输（`edl_transport.py` / `edl_protocol.py`）。
+
+### 3.2 分级审批 L0–L4（§1.3）
+
+| 级 | 语义 | 示例 |
+|---|---|---|
+| L0 | 只读、幂等 | 状态快照、属性、分区表、探针检测 |
+| L1 | 低风险写 | 探针推送、`set_active` |
+| L2 | 中等风险 | 普通写（`push` 白名单内）、作业 |
+| L3 | 高风险 | 擦除/写入分区（白名单内） |
+| L4 | 红线（需额外确认） | 烧录镜像、EDL 写入（`NOT_AUTHORIZED` 未授权时拒绝） |
+
+### 3.3 三道闸（§8）
+
+1. **前置条件闸**：root / 挂载 / 模式不满足 → 拒绝（如 `NO_ROOT`、`DATA_NOT_MOUNTED`）。
+2. **红线闸**：分区与路径白名单（23 条红线）；越界 → `REDLINE` / `PATH_DENIED`。
+3. **安全闸**：L0–L4 分级；L1+ 需 `confirmToken`（dry-run 先行），L4 需 `NOT_AUTHORIZED` 授权。
+
+### 3.4 传输层设计（硬约束）
+
+- 自动重连**只在传输层**：指数退避 + 抖动（`max_attempts=5`，`budget_ms=60000`）。
+- **业务层不自动重试**（刻意）。
+- `net.counter_is_evidence = false`（计数不能作为连通性证据，需真实探测）。
+
+---
+
+## 4. 验证证据
+
+### 4.1 单元测试
+
+`& $env:MIMO_PYTHON -m unittest discover -s tests/unit`（`-s tests/unit`，不加 `-t .`）：
+
+```
+Ran 288 tests in 19.841s
+OK
+```
+
+覆盖：错误码、红线白名单、策略默认值、状态判别、退避算法、传输层故障白名单、EDL 协议解析、多设备串口解析、帧通道序重排（rgbx/bgrx 双布局 + 非法值 + 配置透传）。
+
+### 4.2 集成测试（真机）
+
+`tests/integration/test_integration_device.py`：2 项 live 断言（真机连接时运行）。
+
+### 4.3 冒烟测试（stdio 全链路）
+
+`.tmp_smoke.py`（设备无关版）在真机上：
+
+- `initialize` → `serverInfo` 正确、`protocolVersion` 回显。
+- `tools/list` → 53 个工具，级别分布正确。
+- `device_list` → 动态枚举全部在线设备；多设备时 `ambiguous=true`。
+- `device_status`（无 serial，多设备）→ `MULTIPLE_DEVICES`；带 serial → 该设备快照。
+- `device_props`（serial）→ `ro.product.model` 非空。
+- `probe_push`（L1 闸门：dry-run 取令牌 → 执行到 `/tmp`）。
+- `recovery_screenshot`（recovery 设备，serial）→ `drm_probe` 通道、1080x2400、PNG 落盘。
+- `recovery_input`（recovery 设备，serial，L2 闸门：仅 dry-run 校验 `confirm_required=true` + `would_run.scale`，冒烟内**不执行注入**，避免驱动 UI）。
+- `probe_status` → 探针 `present`。
+- `edl_detect` → `EDL_UNAVAILABLE`（无 9008 设备，优雅降级）。
+- `fastboot_flash` 缺参 → `INVALID_ARG`（红线前拦截）。
+- 未知方法 → `-32601`。
+
+结果：**PASS**（见 §4.4 输出摘要）。
+
+### 4.4 冒烟输出摘要
+
+```
+[PASS] initialize serverInfo | {'name': 'android-debug-mcp', 'version': '0.1.0'}
+[PASS] initialize protocolVersion
+[PASS] tools/list count | count=53 expected=53
+[PASS] tools/list levels | {'L2': 13, 'L0': 31, 'L3': 1, 'L4': 3, 'L1': 5}
+[PASS] tool present device_list / device_status / recovery_screenshot / recovery_input / edl_detect / probe_push / net_verify / fastboot_flash
+[PASS] device_list ok | devices=[<serial_B>(system,<model_B>), <serial_A>(recovery,<model_A>)] connectableCount=2 ambiguous=True
+[PASS] device_list ambiguous | True
+[PASS] device_status no-serial -> MULTIPLE_DEVICES | MULTIPLE_DEVICES
+[PASS] device_status(serial) ok+mode | <serial_A> recovery
+[PASS] device_props model nonempty | <model_A>
+[PASS] probe_push dry-run confirm_required | True
+[PASS] probe_push executed to /tmp | /tmp/drmscreen64
+[PASS] recovery_screenshot ok+channel | drm_probe
+[PASS] recovery_screenshot dims>0 | 1080x2400
+[PASS] recovery_screenshot cleanup | True
+[PASS] recovery_screenshot png on disk | True
+[PASS] recovery_input dry-run confirm_required | True
+[PASS] recovery_input would_run has scale | [9.999074, 9.999583]
+[PASS] probe_status present | {'drmscreen': True}
+[PASS] edl_detect EDL_UNAVAILABLE | EDL_UNAVAILABLE
+[PASS] fastboot_flash INVALID_ARG | INVALID_ARG
+[PASS] unknown method -> -32601 | -32601
+
+SMOKE_RESULT: PASS
+```
+
+### 4.5 `recovery_input` 真机注入验证（独立，非冒烟）
+
+`.tmp_verify_ri.py`（目标设备动态发现：`adb devices -l` 中 `state=recovery` 且 `product:odin`）在 <serial_A>（Skyward recovery）上验证：
+
+- **L2 闸门 dry-run**：`confirm_required=true`、`level=L2`、`actionable=needs_confirm`、`executed=false`；`would_run` 给出 `touchDevice=/dev/input/event3`、动态 `scale=[9.999074, 9.999583]`（**非硬编码 10**，由轴 max/显示分辨率发现）。
+- **带令牌执行**：`injected=true`、`exit=0`。
+- **屏幕变化（非破坏）**：注入垂直滚动 → `recovery_screenshot` 前后对比，主页滚动位置真实变化（前图搜索栏在上方/`重启` 不可见；后图回到静止态/`重启` 可见），未触发任何菜单动作项。
+- 注入基于 `sendevent` + `/dev/input/event3` 写入（root），不依赖 recovery 是否带 `input` 命令（Skyward 不带）。
+
+### 4.6 截图颜色通道序修复（R↔B 对调）
+
+**症状**（用户报告）：`recovery_screenshot` 截图的颜色异常——蓝色图标变橙色、紫色变淡红、红色变深蓝、橙色变蓝色。
+
+**根因**：帧缓冲在设备内存中按 **R,G,B,X** 存储（Qualcomm msm_drm/DPU scanout），但 `raw_to_png()` 按 **B,G,R,X**（XRGB8888 惯例）读，导致 R↔B 对调。legacy `GETFB` 不报 fourcc，无法从 sysfs 读格式（`/sys/class/drm/card0-*/format` 在 recovery 为空），只能按目视证据确定。
+
+**修复**（不写死第二猜测）：
+- `android_debug_mcp/data/defaults.toml`：新增 `probe.frame_layout = "rgbx"`（可改；`bgrx` 为备选）。
+- `probe.py`：`raw_to_png(..., frame_layout=)` 按 `_FRAME_LAYOUTS` 重排（默认 `rgbx`=R,G,B,X；非法值 `ValueError`）；`capture_drm_frame` 从配置读取并透传；结果字段 `pixelFormat` 改为 `RGBX8888`、新增 `frameLayout`。
+- `fastboot.py`：透传 `frameLayout`。`probes/raw_to_png.py`、`docs/SPEC.md`、`docs/PHASE2-RECOVERY-SCREENSHOT.md`、`docs/CONFIG.md` 同步。
+
+**双机实证**（`probes/color_test.py`，走真实 `probe_push` + `recovery_screenshot` 工具链；`color_sample.py` 像素采样，R↔B 互换派生 `bgrx` 解释对照）：
+
+| 图标 | 真机显示 | MIX4 截图 `rgbx` | 15 Ultra 截图 `rgbx` | 旧 `bgrx`（两机一致） |
+|---|---|---|---|---|
+| WLAN | 蓝 | 蓝 (55,132,255) | 蓝 (55,132,255) | 橙 (255,132,55) ✗ |
+| 清除数据 | 红 | 红 (250,62,52) | 红 (250,59,49) | 蓝 ✗ |
+| 安装 | 绿 | 绿 (31,206,60) | 绿 (31,205,59) | 绿 ✓ |
+| 恢复 | 紫 | 紫 (121,105,249) | 紫 (120,105,249) | 橙红 ✗ |
+
+- 两台设备（`<serial_A>` MIX4 / `<serial_B>` 15 Ultra）均为 recovery（同一 Skyward TWRP 菜单），图标色**逐字节一致**（WLAN 都=(55,132,255)，恢复都=(121,105,249)）→ **两机编码相同，且与显示一致**。
+- 两机均 `channel=drm_probe`，`pixelFormat=RGBX8888`、`frameLayout=rgbx`、`remoteCleanupOk=true`；截图见 `probes/color_mix4.png`（1080×2400）、`color_15ultra.png`（1440×3200）。
+- 单测 288 全绿；`probe.frame_layout` 配置线程（非写死）有专门用例 `test_frame_layout_threads_from_config`。
+
+---
+
+## 5. 多设备支持（本次新增）
+
+- 新错误码 `MULTIPLE_DEVICES`（第 27 个，`actionable=blocker`，不在 `TRANSPORT_LAYER_CODES`）。
+- 新工具 `device_list`（L0）：枚举全部 adb 设备 `{serial,state,mode,model?}` + `targetSerial` + `ambiguous`。
+- 串口解析优先级（`resolve_serial`）：显式 `serial` > `config device.expected_serial` > 唯一可连接设备 > 多设备未指定 → `MULTIPLE_DEVICES` > 指定 serial 不存在 → `DEVICE_GONE`。
+- 所有设备作用域工具增加 `serial` 参数，透传到 `read_only_snapshot(ctx, serial=)` / `full_snapshot(...)` → `transport.device_status(serial=)` / `state.snapshot(serial=)`。
+- 真机验证：两台设备（`<serial_B>` system / `<serial_A>` recovery）同时在线时行为正确（见 §4.3）。
+- 附带修复 system 域截图缺陷：`screencap -d 0` 在 Android 16+ 非法（新系统用**逻辑显示 ID**，物理序号被拒），改为 `display` 缺省 `None` 时不传 `-d`（`fastboot.py` 与 `logs.py` 两处同款）。修复后 `recovery_screenshot serial=<serial_B>` → `channel=screencap`、1128265 B、1080x2400 成功。
+
+---
+
+## 6. 安装
+
+### 6.1 环境
+
+- Python 3.14.6（`C:\Program Files\Python314\python.exe`），满足 `requires-python>=3.11`。
+- 主机侧：`adb`（platform-tools）、`fastboot` 在 `PATH`（或配置项）。缺失时工具返回 `TOOL_MISSING`。
+
+### 6.2 安装命令
+
+```powershell
+pip install -e I:\MiMo\android-debug-mcp
+```
+
+### 6.3 全局生效验证（跨会话/工程）
+
+从**任意目录**验证入口点与导入均可用（证明对全部会话/工程生效，不依赖项目 cwd）：
+
+```powershell
+# 导入（任意 cwd）
+python -c "import android_debug_mcp; print(android_debug_mcp.__file__)"
+# 从另一目录完整启动 stdio 服务器
+python -m android_debug_mcp.server
+```
+
+结果：**PASS**（见 §6.4 输出）。
+
+### 6.4 安装验证输出
+
+```
+IMPORT_OK I:\MiMo\android-debug-mcp\src\android_debug_mcp\__init__.py
+INIT_OK {'name': 'android-debug-mcp', 'version': '0.1.0'}   # 从 C:\ 启动
+TOOLS 53
+```
+
+---
+
+## 7. 未验证 / 边界（如实标注，不排除为永久缺陷）
+
+| 项 | 状态 | 原因 |
+|---|---|---|
+| system 域 `screencap` 真机路径 | **已验证** | `recovery_screenshot serial=<serial_B>` → `channel=screencap`、1128265 B、1080x2400 |
+| recovery 域截图（DRM 探针） | **已验证（双机）** | `channel=drm_probe`，MIX4 1080×2400 与 15 Ultra 1440×3200，GETFB/PRIME/mmap/dump 全链路真机 |
+| 截图**颜色通道序** | **已验证（双机）** | `rgbx`（内存序 R,G,B,X）在 MIX4 与 15 Ultra 上均与真机显示一致（蓝 WLAN / 红 清除数据 / 绿 安装 / 紫 恢复）；旧 `bgrx` 假设两机均复现 R↔B 对调。见 §4.6 |
+| 多设备枚举与歧义拒绝 | **已验证** | `device_list` 双设备、无 serial → `MULTIPLE_DEVICES` |
+| `recovery_input` 滚动注入 | **已验证** | dry-run(L2)→令牌→执行 `injected=true`；垂直滚动屏幕变化（前后截图）；动态 scale 发现 |
+| `recovery_input` tap 动作项（安装/清除数据/重启） | **未验证** | 刻意未做（避免触发破坏性 recovery 动作）；仅验证滚动与返回导航 |
+| EDL L4 `NOT_AUTHORIZED` + sahara/firehose 硬件协议 | **未验证** | 无 9008 设备在线；`edl_detect` 已验证优雅降级（`EDL_UNAVAILABLE`） |
+| 多设备 EDL（9008 两台同时） | **未验证** | 无多台 9008 设备 |
+| fastboot 域多设备 | **未验证** | 无多台 fastboot 设备 |
+| 非 root system 设备 `probe_push` | **未验证** | 当前两台均 root；探针以 `/tmp` 为默认 remote |
+| 双设备并发 `shell_bg`/录屏 | **未验证** | 仅按只读组合做双设备真机验证 |
+| 探针/截图对**其他机型**的通用性 | **部分验证** | 已在 MIX4（`<serial_A>`）与 15 Ultra（`<serial_B>`）两台 recovery 真机端到端验证（同一 msm_drm/DPU 路径、通道序一致）；其它 SoC/内核仍可能不同，建议保持 `unverified` 语义以便复验 |
+| **fastboot 域多设备** | **已知限制** | `fastboot_flash/reboot/set_active` 接受 `serial` 但**不传 `-s` 给宿主 fastboot**；且 fastboot 态设备不在 `_CONNECTABLE_STATES`（`transport.py:19` 仅 `device`/`recovery`），`device_status` 对 fastboot 态设备不可解析 → 这些工具对 fastboot 态设备会 `DEVICE_GONE` 提前拦截。当前单设备 fastboot 场景可用；多 fastboot 设备需后续设计（决定 fastboot 态是否算 `device_status` 合法目标并统一 `-s` 透传） |
+| macOS EDL 支持 | 不支持（D1） | 设计决策 |
+
+---
+
+## 8. 工程约束落地（正文级）
+
+- 无硬编码项目事实（serial / odin / model / 接口 / QMI 端口名），全部动态发现。
+- 业务层不自动重试；`net.counter_is_evidence=false`。
+- 零第三方运行时依赖。
+- 未修改 `I:\MiMo\mix4-twrp`；未做 git 操作。

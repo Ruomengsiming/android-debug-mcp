@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 构建/分发产物
+build/
+dist/
+
+# wheel 独立验证 venv
+.venv_wheelcheck/
+
+# 运行时日志与临时冒烟脚本
+debug.log
+.tmp_smoke.py
+
+# 真机证据（大文件/临时件，不进公开仓库；去敏后截图证据 color_mix4/color_15ultra 保留）
+probes/frame.raw
+probes/frame.png
+probes/frame_small.png
+probes/smoke_shot.png
+probes/tmp_*.png

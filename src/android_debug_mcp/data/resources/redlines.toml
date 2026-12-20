@@ -1,0 +1,305 @@
+# 闸二红线表（§1.3 + §8 闸二，R1–R23，结构化）。
+#
+# policy.py 读本表做「命令下发前」拦截：命中即 REDLINE + 安全替代，不执行完再解释。
+#
+# 每条字段：
+#   id             红线编号（R1–R23）。
+#   name           人类可读名称。
+#   forbidden      被禁止的动作（描述，非匹配判据）。
+#   match          匹配判据（实现要点）。kind 决定 policy.py 用哪种检查器：
+#                     partition_in        —— 目标分区 ∈ 指定配置表（key 指向策略键）
+#                     partition_not_in    —— 目标分区 ∉ 指定配置表（白名单外）
+#                     subcommand_in       —— fastboot 子命令 ∈ 禁止表
+#                     bare_reboot         —— reboot 未带显式 target
+#                     set_active_disabled —— 改活动槽且 allow_set_active=false
+#                     dmesg_clear         —— dmesg 带 -c（销毁证据）
+#                     block_device_direct —— 目标为 /dev/block/by-name/*
+#                     rm_rf_root          —— 危险删除模式（rm -rf / 及只读区）
+#                     pm_clear_unconfirmed—— pm clear 且无确认令牌
+#                     edl_write           —— 9008 域写操作
+#                     no_backup           —— 敏感区写而无备份步骤
+#   domain         该红线适用的域（mode）。
+#   approval       覆盖所需审批级（L0–L4）。
+#   unlock_switch  显式解锁开关（策略键）；空串=不可经配置解锁。
+#   requires_backup 覆盖前是否必须整分区备份（L3/L4）。
+#   message/hint   命中时返回的真因与可行动建议（§16 文案表）。
+#
+# 硬约束：红线「解锁」必须是**显式、由用户做出**的决定（配置开关或确认令牌），
+# 且解锁后仍保留「健康计数变化即停」条件（R13）。未解锁的红线 = 硬拦。
+# R1/R22/R23 属 L3/L4，不可经配置文件关闭。
+
+[[redline]]
+id = "R1"
+name = "刷写引导链/底层分区"
+forbidden = "刷 bootloader/xbl/sbl*/tz/hyp/keymaster/devcfg/abl/vbmeta（引导链分区）"
+match = { kind = "partition_in", key = "security.forbidden_partitions" }
+domain = ["fastboot", "recovery", "edl"]
+approval = "L4"
+unlock_switch = "security.allow_bootloader_flash"
+requires_backup = true
+message = "红线 R1：默认禁刷引导链分区（{partition}）"
+hint = "只刷白名单分区；解锁需 security.allow_bootloader_flash=true；L4 分区还需硬开关+物理授权"
+
+[[redline]]
+id = "R2"
+name = "改活动槽 / 裸 reboot"
+forbidden = "未解锁改活动槽（set_active）；裸 adb reboot / fastboot reboot（不带明确目标）"
+match = { kind = "bare_reboot", also = ["set_active_disabled"] }
+domain = ["system", "fastboot"]
+approval = "L2"
+unlock_switch = "security.allow_set_active"
+requires_backup = false
+message = "红线 R2：裸 reboot 会进系统且可能切槽（{action}）"
+hint = "用显式目标：fastboot_reboot target=recovery / reboot recovery；改活动槽需 security.allow_set_active=true"
+
+[[redline]]
+id = "R3"
+name = "写触发整机复位的驱动 sysfs 节点"
+forbidden = "写 boot_adsp/ssr 等「复位类」sysfs 节点（整机重启）"
+match = { kind = "script_pattern", patterns = ["boot_adsp/ssr", "/sys/bus/*/*/ssr"] }
+domain = ["system", "recovery"]
+approval = "L3"
+unlock_switch = ""
+requires_backup = true
+message = "红线 R3：写复位类 sysfs 节点（{path}）会触发整机重启"
+hint = "冷启动；不复位"
+
+[[redline]]
+id = "R4"
+name = "unbind/bind 驱动"
+forbidden = "unbind/bind subsys-pil-tz 等驱动节点"
+match = { kind = "script_pattern", patterns = ["bind", "unbind"], scope = "sysfs_driver" }
+domain = ["system", "recovery"]
+approval = "L3"
+unlock_switch = ""
+requires_backup = true
+message = "红线 R4：驱动 unbind/bind（{path}）"
+hint = "用已验证触发；不用 reprobe"
+
+[[redline]]
+id = "R5"
+name = "内核模块加载"
+forbidden = "rmmod/insmod/finit_module（含自制模块）"
+match = { kind = "script_pattern", patterns = ["rmmod", "insmod", "finit_module"] }
+domain = ["system", "recovery"]
+approval = "L3"
+unlock_switch = ""
+requires_backup = true
+message = "红线 R5：脚本含模块加载动作（{pattern}）"
+hint = "用 stock CFI-valid 模块或 fd-hold / 内核路径"
+
+[[redline]]
+id = "R6"
+name = "写只读 sysfs 状态节点"
+forbidden = "写 subsysN/state 等只读状态节点"
+match = { kind = "script_pattern", patterns = ["subsys[0-9]*/state", "subsys_modem"] }
+domain = ["system", "recovery"]
+approval = "L3"
+unlock_switch = ""
+requires_backup = true
+message = "红线 R6：写只读 sysfs 状态节点（{path}）"
+hint = "用 restart_level + 启动触发；块设备只能 open 持引用"
+
+[[redline]]
+id = "R7"
+name = "restart_level 钉成 NONE/0/disable"
+forbidden = "把 restart_level 钉成 NONE/0/disable"
+match = { kind = "value_in", key = "restart_level", values = ["NONE", "0", "disable"] }
+domain = ["system", "recovery"]
+approval = "L3"
+unlock_switch = ""
+requires_backup = true
+message = "红线 R7：restart_level 被钉成 {value}（无法 pin NONE，U4）"
+hint = "只写 RELATED"
+
+[[redline]]
+id = "R8"
+name = "二次触发一次性节点"
+forbidden = "本次会话已触发过的单次触发节点（如 /dev/ipa）再次触发"
+match = { kind = "session_once", key = "single_trigger_nodes" }
+domain = ["system", "recovery"]
+approval = "L3"
+unlock_switch = ""
+requires_backup = true
+message = "红线 R8：一次性触发节点已触发（{path}）"
+hint = "节点是单次触发；固件须提前就位"
+
+[[redline]]
+id = "R9"
+name = "阻塞式 disconnect"
+forbidden = "阻塞式 disconnect（会挂起）"
+match = { kind = "arg_value", key = "disconnect_mode", values = ["blocking"] }
+domain = ["system", "recovery"]
+approval = "L2"
+unlock_switch = ""
+requires_backup = false
+message = "红线 R9：阻塞式 disconnect"
+hint = "用 -async；状态从 status.json 对账"
+
+[[redline]]
+id = "R10"
+name = "kill 被监管重拉的进程"
+forbidden = "kill 无同脚本行 start 的被监管进程（~1 s 重拉）"
+match = { kind = "script_pattern", patterns = ["kill -9", "kill -15"], scope = "needs_same_line_start" }
+domain = ["system", "recovery"]
+approval = "L2"
+unlock_switch = ""
+requires_backup = false
+message = "红线 R10：kill 被监管进程且同脚本行无 start"
+hint = "走应用命令停止；换二进制须同脚本行 kill -9 + nohup"
+
+[[redline]]
+id = "R11"
+name = "改只读分区 / remount 为 rw"
+forbidden = "remount /system//vendor 为 rw；写只读分区"
+match = { kind = "script_pattern", patterns = ["remount", "mount -o remount,rw"], scope = "ro_partition" }
+domain = ["system", "recovery"]
+approval = "L3"
+unlock_switch = ""
+requires_backup = true
+message = "红线 R11：改只读分区（{pattern}）"
+hint = "放 ramdisk 或 persist；只读分区不改"
+
+[[redline]]
+id = "R12"
+name = "删/改 /data/adb/magisk*"
+forbidden = "delete/mv /data/adb/magisk*（破坏 root）"
+match = { kind = "script_pattern", patterns = ["/data/adb/magisk"] }
+domain = ["system"]
+approval = "L3"
+unlock_switch = ""
+requires_backup = true
+message = "红线 R12：脚本触碰 /data/adb/magisk*（{pattern}）"
+hint = "magisk --ensure 自愈；验证用改名而非删除"
+
+[[redline]]
+id = "R13"
+name = "设备崩溃后原地重试"
+forbidden = "已见健康计数（crash_count）变化仍重试"
+match = { kind = "crash_count_changed" }
+domain = ["system", "recovery", "fastboot", "edl"]
+approval = "L0"
+unlock_switch = ""
+requires_backup = false
+message = "红线 R13：crash_count {before} -> {after} 说明子系统已重启"
+hint = "不重试、请重启（fastboot_reboot recovery）+ 停下取证"
+
+[[redline]]
+id = "R14"
+name = "未显式授权的写操作"
+forbidden = "QMI SET 类未 authorize 的写操作"
+match = { kind = "authorize_required" }
+domain = ["system", "recovery"]
+approval = "L2"
+unlock_switch = ""
+requires_backup = false
+message = "红线 R14：写操作未显式授权（authorize=false）"
+hint = "SET 必须显式授权；默认只 GET"
+
+[[redline]]
+id = "R15"
+name = "硬编码动态句柄"
+forbidden = "参数出现字面量端口/mux id/接口名（每 boot 漂移）"
+match = { kind = "literal_handle" }
+domain = ["system", "recovery"]
+approval = "L2"
+unlock_switch = ""
+requires_backup = false
+message = "红线 R15：硬编码动态句柄（{handle}）"
+hint = "句柄每 boot 漂移；接口按 rmnet_*/wlan* 扫描，禁止硬编码"
+
+[[redline]]
+id = "R16"
+name = "dmesg -c（销毁证据）"
+forbidden = "dmesg -c 会清空环形缓冲区"
+match = { kind = "dmesg_clear" }
+domain = ["system", "recovery"]
+approval = "L1"
+unlock_switch = ""
+requires_backup = false
+message = "红线 R16：dmesg -c 会销毁证据"
+hint = "改 dmesg > 文件 后 pull"
+
+[[redline]]
+id = "R17"
+name = "覆盖已有镜像/文件"
+forbidden = "目标镜像/文件已存在仍写入"
+match = { kind = "overwrite_existing" }
+domain = ["system", "recovery", "fastboot", "edl"]
+approval = "L2"
+unlock_switch = ""
+requires_backup = true
+message = "红线 R17：目标已存在（{path}）"
+hint = "换新名字；出包前确认未占用"
+
+[[redline]]
+id = "R18"
+name = "同一资源两个写者"
+forbidden = "同一时刻两个控制者写同一资源（WiFi/数据面）"
+match = { kind = "two_writers" }
+domain = ["system", "recovery"]
+approval = "L2"
+unlock_switch = ""
+requires_backup = false
+message = "红线 R18：同一资源已有控制者（{resource}）"
+hint = "同一时刻只有一个写者"
+
+[[redline]]
+id = "R19"
+name = "直写 /dev/block/by-name/*"
+forbidden = "直写 by-name 块设备"
+match = { kind = "block_device_direct" }
+domain = ["system", "recovery"]
+approval = "L2"
+unlock_switch = "security.allow_block_direct_write"
+requires_backup = true
+message = "红线 R19：直写块设备（{path}）"
+hint = "走 fastboot flash 或文件系统接口"
+
+[[redline]]
+id = "R20"
+name = "rm -rf /（及只读区）"
+forbidden = "rm -rf /、/system、/vendor 等危险删除模式"
+match = { kind = "rm_rf_root" }
+domain = ["system", "recovery"]
+approval = "L1"
+unlock_switch = ""
+requires_backup = false
+message = "红线 R20：危险删除模式（{path}）"
+hint = "只允许白名单路径下删除"
+
+[[redline]]
+id = "R21"
+name = "未经确认的 pm clear"
+forbidden = "pm clear 无确认令牌"
+match = { kind = "pm_clear_unconfirmed" }
+domain = ["system"]
+approval = "L2"
+unlock_switch = "security.confirm_pm_clear"
+requires_backup = false
+message = "红线 R21：未经确认的 pm clear"
+hint = "需确认令牌（security.confirm_pm_clear=true）"
+
+[[redline]]
+id = "R22"
+name = "写 NV/加密镜像前不备份"
+forbidden = "敏感区写且无备份步骤"
+match = { kind = "no_backup" }
+domain = ["fastboot", "recovery", "edl"]
+approval = "L3"
+unlock_switch = ""
+requires_backup = true
+message = "红线 R22：写 {target} 前需整分区备份"
+hint = "先 edl_backup_full/分区备份，再重试"
+
+[[redline]]
+id = "R23"
+name = "9008/EDL 侧写底层分区"
+forbidden = "9008 域写 GPT/底层分区/erase 引导分区/上传 firehose"
+match = { kind = "edl_write" }
+domain = ["edl"]
+approval = "L4"
+unlock_switch = ""
+requires_backup = true
+message = "红线 R23：9008/EDL 侧写操作（{action}）默认禁止（L4）"
+hint = "需硬开关 + 物理授权文件 + 整闪存备份；不可经配置文件关闭"

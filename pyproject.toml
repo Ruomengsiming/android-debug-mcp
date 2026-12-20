@@ -1,0 +1,30 @@
+[project]
+name = "android-debug-mcp"
+version = "0.1.0"
+description = "通用安卓调试 MCP 服务器（四域全覆盖：system/fastboot/recovery/9008-EDL；L0–L4 分级审批；零第三方运行时依赖）"
+requires-python = ">=3.11"
+# 决策 1：零第三方运行时依赖
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+android-debug-mcp = "android_debug_mcp.server:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+# wheel 自包含：规范资源随包分发（pip install . / 装 wheel 后仍可读默认配置、红线表、
+# 状态探针脚本与探针二进制）。
+[tool.setuptools.package-data]
+android_debug_mcp = [
+    "data/defaults.toml",
+    "data/probes/*",
+    "data/resources/*",
+    "data/resources/scripts/*",
+]

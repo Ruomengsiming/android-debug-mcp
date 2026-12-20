@@ -1,0 +1,66 @@
+# 能力矩阵（§2.11：域 → 工具存在性）。工具层查表，不假设存在；会话开始与域切换时用一次存在性探测校正。
+#
+# 每域一表：能力 → { present, fallback }。
+#   present    该域是否「预期」存在（查表结论；实际以会话内探测为准）。
+#   fallback   缺失时的替代（§2.11「缺失时」列；全缺 → TOOL_MISSING + hint）。
+#
+# 蜂窝专属行（QMI/`subsys`/`/dev/ipa`）只作附录 A 证据，不进入产品能力；保留为说明。
+
+[domain.recovery]
+id = { present = true, fallback = "su -c id" }
+ip = { present = false, fallback = "ifconfig + /proc/net/{route,fib_trie}" }
+ifconfig = { present = true, fallback = "toybox ifconfig" }
+ping = { present = true, fallback = "toybox ping" }
+route = { present = false, fallback = "cat /proc/net/route" }
+sbin = { present = false, fallback = "不要 exec 任何 /sbin/*" }
+getprop = { present = true, fallback = "—" }
+su = { present = true, fallback = "recovery 直接 root，无需 su" }
+grep = { present = true, fallback = "toybox 默认 ERE；一律 -E" }
+dmesg = { present = true, fallback = "只读" }
+fastboot_host = { present = false, fallback = "唯一能写分区的域：flash 白名单 / reboot <target>" }
+edl_host = { present = false, fallback = "独立传输：9008 不是 adb 域；firehose 在 host 侧" }
+
+[domain.system]
+id = { present = true, fallback = "uid=2000(shell)" }
+ip = { present = true, fallback = "—" }
+ifconfig = { present = true, fallback = "toybox ifconfig" }
+ping = { present = true, fallback = "toybox ping" }
+route = { present = true, fallback = "cat /proc/net/route" }
+sbin = { present = true, fallback = "—" }
+getprop = { present = true, fallback = "—" }
+su = { present = false, fallback = "Magisk 经 su -c / magisk su" }
+grep = { present = true, fallback = "—" }
+dmesg = { present = false, fallback = "非 root 系统 dmesg denied（U3）；root 域取证" }
+fastboot_host = { present = true, fallback = "—" }
+edl_host = { present = false, fallback = "—" }
+
+[domain.system_magisk]
+id = { present = true, fallback = "经 su -c" }
+ip = { present = true, fallback = "—" }
+ifconfig = { present = true, fallback = "toybox ifconfig" }
+ping = { present = true, fallback = "toybox ping" }
+route = { present = true, fallback = "cat /proc/net/route" }
+sbin = { present = true, fallback = "—" }
+getprop = { present = true, fallback = "—" }
+su = { present = true, fallback = "su -c / magisk su" }
+grep = { present = true, fallback = "—" }
+dmesg = { present = true, fallback = "只读" }
+fastboot_host = { present = true, fallback = "—" }
+edl_host = { present = false, fallback = "—" }
+
+[domain.fastboot]
+id = { present = false, fallback = "fastboot 不是 adb 域" }
+getvar = { present = true, fallback = "—" }
+flash = { present = true, fallback = "唯一能写分区的域" }
+reboot = { present = true, fallback = "显式 target" }
+set_active = { present = true, fallback = "默认禁止（R2）" }
+sideload = { present = false, fallback = "recovery 域 adb sideload" }
+
+[domain.edl]
+detect = { present = true, fallback = "host 侧 edl/firehose" }
+chipinfo = { present = true, fallback = "—" }
+partition_list = { present = true, fallback = "—" }
+upload_firehose = { present = true, fallback = "L4（默认禁止 + 硬开关）" }
+partition_write = { present = true, fallback = "L4（默认禁止 + 硬开关）" }
+erase_partition = { present = true, fallback = "L4（默认禁止 + 硬开关）" }
+backup_full = { present = true, fallback = "L3（默认关，需二次审批）" }

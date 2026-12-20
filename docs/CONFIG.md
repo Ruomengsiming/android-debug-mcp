@@ -1,0 +1,135 @@
+# CONFIG — 策略配置说明（SPEC §4）
+
+本文件是 **android-debug-mcp** 的全部策略键参考。键来源以 `android_debug_mcp/data/defaults.toml` 为准（**与源码一致**，
+验收依据）；产品代码**禁止**把任何阈值/次数/路径写成字面量，一律经 `config.get_policy(key)` 读取。
+
+## 1. 覆盖优先级（高 → 低）
+
+```
+环境变量 ADM_CONFIG_PATH（指向一个 TOML 文件）
+  >  包内 android_debug_mcp/data/defaults.toml（wheel 自包含，随 package-data 分发）
+  >  源码树 config/defaults.toml（包内数据缺失时回退，editable/开发树）
+  >  代码内置默认
+```
+
+- `ADM_CONFIG_PATH` 指向的 TOML **只覆盖其中写出的键**；未写出的键沿用 `android_debug_mcp/data/defaults.toml` 默认值。
+- `android_debug_mcp/data/defaults.toml` 是**包内规范默认**（`src/android_debug_mcp/data/defaults.toml`）；`pip install .` 或安装 wheel 后仍可读（不再依赖仓库根 `config/`）。
+- 测试与部署用 `ADM_CONFIG_PATH` 注入自定义配置，**不依赖环境**。
+- **不可经配置文件关闭**（硬约束，§1.3.3）：`security.l4_hard_switch`、`edl.auth_file`、
+  `write.default_dry_run`、`net.counter_is_evidence`、`transport.reconnect_state_reprobe`、
+  `state.probe.require_known`、`transport.shell_hard_cap_ms`、`security.deny_rm_rf_root`、
+  `state.probe.sideload` —— 这些键在 `config.py` 的 `_NOT_MODIFIABLE` 集合中，`set_policy` 拒绝修改。
+
+## 2. 键参考（全部 42 个键）
+
+### 2.1 主机工具路径（§4.5）
+
+| 键 | 默认 | 可改 | 说明 |
+|---|---|---|---|
+| `adb_path` | `adb`（PATH） | 是 | 主机 adb；找不到 → `TOOL_MISSING` + `hint` |
+| `fastboot_path` | `fastboot`（PATH） | 是 | 主机 fastboot；找不到 → `TOOL_MISSING` + `hint` |
+| `device.expected_serial` | `""`（不校验） | 是 | 期望 serial（空=不校验） |
+
+### 2.2 传输层与重连（§4.1）
+
+| 键 | 默认 | 可改 | 说明 |
+|---|---|---|---|
+| `transport.max_attempts` | `5` | 是 | 重试上限（首次 + 重试） |
+| `transport.budget_ms` | `60000` | 是 | 总预算 60s（超限抛 `TRANSPORT_RETRY_EXCEEDED`） |
+| `transport.backoff_base_ms` | `1000` | 是 | 初始退避 |
+| `transport.backoff_max_ms` | `30000` | 是 | 退避封顶 |
+| `transport.backoff_multiplier` | `2.0` | 是 | 指数倍率 |
+| `transport.backoff_jitter` | `0.2` | 是 | 抖动比例（±20%），必须有（防同步共振） |
+| `transport.adb_connect_timeout_ms` | `15000` | 是 | adb 连接/`adb devices` 超时 |
+| `transport.shell_timeout_ms` | `210000` | 是 | 前台 `adb shell` 超时（必须 < 220000） |
+| `transport.shell_hard_cap_ms` | `220000` | 否 | 硬上限（~220s 被掐断，F5），前台绝不越此 |
+| `transport.sideload_timeout_ms` | `600000` | 是 | `recovery_sideload` 长传输超时（默认 10min），独立于 shell 超时 |
+| `transport.poll_interval_ms` | `2000` | 是 | 后台作业文件轮询间隔 |
+| `transport.poll_max_wait_ms` | `3600000` | 是 | 后台作业最长等待（默认 1h） |
+| `transport.reconnect_state_reprobe` | `true` | 否 | **必须 true**：重连成功后重新判别状态（§6.3） |
+
+### 2.3 状态判别（§4.2）
+
+| 键 | 默认 | 可改 | 说明 |
+|---|---|---|---|
+| `state.probe.timeout_ms` | `20000` | 是 | 状态快照整体超时 |
+| `state.probe.refresh_stale_ms` | `3000` | 是 | 快照缓存有效期（未过期且 `refresh=false` 用缓存） |
+| `state.probe.require_known` | `true` | 否 | **必须 true**：任一关键项 `unknown` → `STATE_UNKNOWN`（§9） |
+| `state.probe.sideload` | `unknown` | 否 | sideload 子状态（`unknown`/`ready`）；本项目未实测，标 unverified；未进入 sideload 时 `recovery_sideload` 拒（`WRONG_MODE`） |
+
+### 2.4 写操作与安全（§4.3）
+
+| 键 | 默认 | 可改 | 说明 |
+|---|---|---|---|
+| `write.default_dry_run` | `true` | 否 | **必须 true**：真实写默认 dry-run，需确认令牌 |
+| `write.confirm_token_ttl_ms` | `60000` | 是 | 确认令牌有效期（一次性，过期作废） |
+| `security.forbidden_partitions` | `[bootloader, xbl, sbl*, tz, hyp, keymaster, devcfg, abl, vbmeta]` | 是 | 引导链/底层分区（默认禁刷，L4） |
+| `security.allowed_partitions` | `[boot, recovery, system, vendor, dtbo, userdata, cache, persist]` | 是 | 常见可刷分区白名单 |
+| `security.l1_sensitive_partitions` | `[boot, system, recovery]` | 是 | 闸三 L1「敏感分区带前置备份」所指分区（defaults.toml 键，补充 §4 表） |
+| `security.allow_bootloader_flash` | `false` | 是 | 显式解锁引导链刷写（默认关） |
+| `security.forbidden_fastboot_sub` | `[erase, format, oem]` | 是 | `fastboot` 禁止子命令 |
+| `security.allow_block_direct_write` | `false` | 是 | 直写 by-name 块设备（默认关） |
+| `security.confirm_pm_clear` | `true` | 是 | `pm clear` 需确认（默认必须） |
+| `security.deny_rm_rf_root` | `true` | 否 | **必须 true**：拒绝 `rm -rf /` |
+| `security.path_whitelist` | `[/data/local/tmp, /sdcard, /tmp, /data/misc/*, /data/adb/*]` | 是 | 设备路径白名单前缀 |
+| `security.allow_set_active` | `false` | 是 | 改活动槽（默认关，R2；L2 令牌） |
+| `security.l4_hard_switch` | `false` | 否 | **进程内硬开关**（L4 放行必要条件；**不可经配置文件开启**，仅代码/进程标志） |
+| `edl.firehose_path` | `""`（未配置） | 是 | firehose 编程器本地路径；缺失 → `EDL_UNAVAILABLE` |
+| `edl.auth_file` | `""` | 否 | **物理授权文件**（L4 放行必要条件；缺失/不存在 → L4 拒，**不可经配置绕过**） |
+| `edl.backup_dir` | `./edl-backups` | 是 | 9008 整闪存备份输出目录（`edl_backup_full`） |
+
+### 2.5 网络与连通性（§4.4）
+
+| 键 | 默认 | 可改 | 说明 |
+|---|---|---|---|
+| `net.counter_is_evidence` | `false` | 否 | **必须 false**：计数器不是证据（F12，不可改） |
+| `net.verify.icmp_target` | `223.5.5.5` | 是 | 真实流量目标（§11.1） |
+| `net.verify.icmp_count` | `5` | 是 | ICMP 包数 |
+| `net.verify.accept_loss_percent` | `0` | 是 | 判定可用允许丢包率 |
+| `net.metric.wifi` | `0` | 是 | WiFi 默认路由 metric |
+| `net.metric.cell` | `30000` | 是 | 蜂窝默认路由 metric（示例值） |
+
+### 2.6 设备侧探针（§4.6 / §2.10）
+
+| 键 | 默认 | 可改 | 说明 |
+|---|---|---|---|
+| `probe.drmscreen_binary` | `drmscreen64` | 是 | 主机侧 DRM/KMS 帧读回探针（静态 arm64 ELF；纯文件名相对包内 `data/probes/` 解析，绝对路径原样使用） |
+| `probe.remote_tmp_dir` | `/tmp` | 是 | 设备侧帧输出 + 探针默认目录（recovery 域恒可用，不依赖 `/data` 挂载） |
+| `probe.remote_binary` | `drmscreen64` | 是 | 设备侧探针文件名 |
+| `probe.frame_layout` | `rgbx` | 是 | 帧像素**通道内存序**（`rgbx`=R,G,B,X / `bgrx`=B,G,R,X）。legacy GETFB 不报 fourcc，只能按目视证据确定；默认 `rgbx` 已在 <serial_A>（MIX4）与 <serial_B>（15 Ultra）两台 recovery 真机验证——图标色与真机一致（WLAN 蓝、清除数据红、安装绿、恢复紫）。若在其它设备发现色彩对调（蓝↔橙、红↔蓝），改此键即可，勿改代码。 |
+
+## 3. 示例自定义 TOML
+
+```toml
+# 自定义策略（ADM_CONFIG_PATH 指向本文件；只覆盖写出的键，其余沿用 android_debug_mcp/data/defaults.toml）
+adb_path = "C:\\adb\\adb.exe"            # Windows 绝对路径示例
+fastboot_path = "C:\\adb\\fastboot.exe"
+
+[transport]
+shell_timeout_ms = 180000                # 收紧前台 shell 超时
+sideload_timeout_ms = 900000             # sideload 传输放宽到 15 分钟
+
+[write]
+confirm_token_ttl_ms = 30000             # 令牌 TTL 收紧到 30s
+
+[security]
+allowed_partitions = ["boot", "recovery", "system", "vendor", "dtbo", "userdata", "cache", "persist"]
+path_whitelist = ["/data/local/tmp", "/sdcard", "/tmp", "/data/misc/*", "/data/adb/*"]
+# 下面两个键**不可**经配置文件开启（只能代码/进程标志 + 物理授权文件）：
+# l4_hard_switch = true          # 无效：set_policy 拒绝
+# edl.auth_file = "..."          # 无效：set_policy 拒绝
+
+[edl]
+firehose_path = "D:\\firehose\\prog_ufs_firehose_ddr.elf"
+backup_dir = "D:\\edl-backups"
+
+[net.verify]
+icmp_target = "8.8.8.8"
+icmp_count = 10
+
+[device]
+expected_serial = "<serial_A>"             # 非空则 device_serial_check 强制校验
+```
+
+> **注意**：`[security]` 表内注释掉的两行若被写成 `true`/路径，`set_policy` 会抛 `PolicyError`（不可改键）；
+> 部署时不要尝试经配置文件开启 L4。TAML 文件需为 UTF-8 无 BOM（Windows 下避免 BOM 导致解析错误）。

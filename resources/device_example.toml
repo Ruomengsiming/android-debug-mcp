@@ -1,0 +1,50 @@
+# ★ 示例配置（仅作示例）。
+#
+# 本文件记录**一台具体设备**的调试上下文，用作 `android_debug_mcp/data/defaults.toml` 的**取值示例**与
+# 故障排查参考。**逻辑不得硬编码这些值**：产品代码一律从**探测**（state_probe.sh /
+# device_partitions / net_interfaces）或**运行时配置**读取。
+#
+# 部署方式（可选）：复制本文件为 `defaults.toml`，或复制其中需要的键到你的 defaults.toml，
+# 再经 `ADM_CONFIG_PATH` 注入。未配置的键保持默认（如 `device.expected_serial = ""` 即不校验）。
+#
+# 来源标注：以下全部为**某一台具体设备**的实测事实（见 docs/SPEC.md 附录 A，**不可移植**）——
+# 正常安卓设备一般不会遇到类似问题，**不作为产品逻辑、不作为默认行为**。
+
+[device]
+# 期望 serial（空=不校验；非空则 device_serial_check 比对）
+expected_serial = ""
+# 设备代号（仅示例，不校验）
+codename = "odin"
+# SoC 家族（仅示例）
+soc = "SM8350"
+
+[example.a_b_slot]
+# A/B 槽布局（示例）：boot_a = 系统+Magisk / boot_b = recovery。
+# 逻辑不得假设「某槽必是系统」。真机以 `getprop ro.boot.slot_suffix` + 交叉验证为准（§5.3）。
+boot_a = "system"
+boot_b = "recovery"
+# slotTrusted 交叉验证：recovery 里 slot_suffix 会误导；reboot system 常切到反面槽。
+slot_trusted_in_recovery = false
+
+[example.network]
+# 接口名示例（每 boot 漂移，禁止硬编码；R15）。
+# 通用做法：按前缀扫描 `rmnet_*` / `wlan*` / `wwan*`（net_interfaces 给出实际值）。
+wifi = "wlan0"
+cellular = ["rmnet_aera", "rmnet_ipa0"]
+
+[example.recovery_paths]
+# 该设备 recovery **没有 /sbin**（F2）；toybox 无 ip applet（F3）。
+# 通用替代：ifconfig + /proc/net/route + /proc/net/fib_trie；ping 用 toybox ping。
+has_sbin = false
+has_ip_applet = false
+
+[example.thermal]
+# 温度区示例（/sys/class/thermal/thermal_zone*，从探测读，不硬编码）
+zones = ["cpu-0-0-usr", "gpuss", "battery"]
+
+[example.edl]
+# firehose 编程器示例（本机路径，部署时改）。
+# L4 写操作需硬开关 + 物理授权文件；缺失 → NOT_AUTHORIZED / LEVEL_UPGRADE_REQUIRED。
+firehose_path = ""
+auth_file = ""
+backup_dir = "./edl-backups"

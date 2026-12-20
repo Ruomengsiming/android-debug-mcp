@@ -1,0 +1,21 @@
+=== drmscreen on <serial_A> (recovery, msm_drm/DPU) ===
+[layout] sizeof fb_cmd2=104 card_res=64 crtc=104 get_plane=32 plane_res=16 connector=80 modeinfo=68 prime=12 dumb=32
+[open /dev/dri/card0] OK fd=3
+[getversion] OK v1.4.0 name='msm_drm' date='20130625'
+[getcap] PRIME=0x3
+[getcap] DUMB=0x1
+[setcap] UNIVERSAL_PLANES OK
+[getresources] counts: fbs=0 crtcs=2 conns=2 encoders=2 range=0x0..16384x8640
+  crtc id=132 fb_id=59 mode_valid=1 x=0 y=0 gamma=0 mode=1080x2400@120 flags=0x40000000
+  crtc id=193 fb_id=0 mode_valid=0 x=0 y=0 gamma=0 mode=0x0@0 flags=0x0
+[getplaneres] OK count_planes=16
+  plane[0] id=63 crtc_id=132 fb_id=59 possible=0x3 formats=48
+  plane[1..15] id=83..129 crtc_id=0 fb_id=0 (inactive)
+[fb2#59] GETFB2(fb=59) FAIL errno=22 (Invalid argument)     <-- modern GETFB2 blocked
+[legacy GETFB fb=59] OK: w=1080 h=2400 pitch=4352 bpp=32 depth=24 handle=1
+[legacy->PRIME fb=59] fd=4
+[legacy->PRIME fb=59] mmap OK size=10444800 map=0x739ed9d000
+    hex[0..256]: f3f3f3fff3f3f3ff... (repeating 0xf3f3f3ff = light-gray background)
+    stats: samples=10444806 distinct_bytes=256 min=0 max=255 zero_frac=0.001 off_frac=0.079
+[dump] wrote 10444800 bytes to /data/local/tmp/frame.raw
+=== end ===

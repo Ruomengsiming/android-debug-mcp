@@ -1,0 +1,96 @@
+# 策略默认值集中处（§4 全部键）。产品代码一律经 config.get_policy 读取，禁止字面量。
+
+# ---- §4.5 主机工具路径（顶层键，须在任一 [table] 之前）----
+adb_path = "adb"
+fastboot_path = "fastboot"
+
+# ---- §4.1 传输层与重连 ----
+[transport]
+max_attempts = 5
+budget_ms = 60000
+backoff_base_ms = 1000
+backoff_max_ms = 30000
+backoff_multiplier = 2.0
+backoff_jitter = 0.2
+adb_connect_timeout_ms = 15000
+shell_timeout_ms = 210000
+shell_hard_cap_ms = 220000
+sideload_timeout_ms = 600000
+poll_interval_ms = 2000
+poll_max_wait_ms = 3600000
+reconnect_state_reprobe = true
+
+# ---- §4.2 状态判别 ----
+[state.probe]
+timeout_ms = 20000
+refresh_stale_ms = 3000
+require_known = true
+sideload = "unknown"
+
+# ---- §4.3 写操作与安全 ----
+[write]
+default_dry_run = true
+confirm_token_ttl_ms = 60000
+
+[security]
+forbidden_partitions = ["bootloader", "xbl", "sbl*", "tz", "hyp", "keymaster", "devcfg", "abl", "vbmeta"]
+allowed_partitions = ["boot", "recovery", "system", "vendor", "dtbo", "userdata", "cache", "persist"]
+# §8 闸三 L1「敏感分区带前置备份」所指的分区名（boot/system/recovery），闸三 L1 据此要求备份
+l1_sensitive_partitions = ["boot", "system", "recovery"]
+allow_bootloader_flash = false
+forbidden_fastboot_sub = ["erase", "format", "oem"]
+allow_block_direct_write = false
+confirm_pm_clear = true
+deny_rm_rf_root = true
+path_whitelist = ["/data/local/tmp", "/sdcard", "/tmp", "/data/misc/*", "/data/adb/*"]
+allow_set_active = false
+l4_hard_switch = false
+
+[edl]
+firehose_path = ""
+auth_file = ""
+backup_dir = "./edl-backups"
+# EDL VID/PID 表（参考实现 usb_ids.py；协议常量，允许扩展非高通 EDL 如 Sony 0x0fce:*）
+usb_vid_pid = [["0x05c6", "0x9008"], ["0x05c6", "0x900e"], ["0x05c6", "0x9025"]]
+# EDL 传输层默认超时（ms）
+timeout_ms = 2000
+
+# ---- §4.4 网络与连通性 ----
+[net]
+counter_is_evidence = false
+
+[net.verify]
+icmp_target = "223.5.5.5"
+icmp_count = 5
+accept_loss_percent = 0
+
+[net.metric]
+wifi = 0
+cell = 30000
+
+# ---- §4.5 设备 ----
+[device]
+expected_serial = ""
+
+# ---- §4.6 设备侧探针（§2.10 / §2.4 recovery 截图通道）----
+[probe]
+# 主机侧 DRM/KMS 帧读回探针（静态 arm64 ELF，NDK 产物）；相对包内 data/probes/ 解析
+# （纯文件名 → 相对包内数据目录；绝对路径 → 原样使用，见 probe_binary_path）。
+drmscreen_binary = "drmscreen64"
+# 设备侧帧输出 + 探针二进制的默认目录（recovery 域恒可用，不依赖 /data 挂载；
+# /tmp 在 path_whitelist 内，且不受 require_data_writable 的 /data 门限约束）。
+remote_tmp_dir = "/tmp"
+remote_binary = "drmscreen64"
+# 帧像素通道序（legacy GETFB 不报 fourcc，只能按目视证据确定内存序）。
+#   rgbx = 内存序 R,G,B,X（recovery 真机已验证：蓝色/红色图标在旧 BGRX 假设下
+#          分别被读成橙/蓝，即 R↔B 对调；改为内存序 R,G,B,X 后颜色与真机一致）
+#   bgrx = 内存序 B,G,R,X（XRGB8888 惯例；保留为可切换选项，不写死第二种猜测）
+frame_layout = "rgbx"
+
+# ---- §4.7 recovery 域触摸注入（§2.8 recovery_input）----
+[recovery.input]
+# swipe 缺省时长（ms）；tap 不使用。阈值一律经 get_policy，不在产品代码写字面量。
+default_duration_ms = 120
+# 相邻插值点目标间隔（ms）：steps = duration / step_ms，钳制 [2, max_steps]。
+step_ms = 16
+max_steps = 60
