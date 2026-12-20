@@ -52,7 +52,7 @@ python -m android_debug_mcp.server
 |---|---|---|
 | Windows x64 | `android-debug-mcp-windows-x64.exe` | `windows-latest` |
 | macOS x64 | `android-debug-mcp-macos-x64` | `macos-15-intel` |
-| macOS arm64 | `android-debug-mcp-macos-arm64` | `macos-14` |
+| macOS arm64 | `android-debug-mcp-macos-arm64` | `macos-15` |
 | Linux x86_64 | `android-debug-mcp-linux-x86_64` | `ubuntu-latest` |
 | Linux aarch64 | `android-debug-mcp-linux-aarch64` | `ubuntu-24.04-arm` |
 

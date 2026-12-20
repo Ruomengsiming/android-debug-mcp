@@ -19,7 +19,7 @@ jobs:
           - os: macos-15-intel
             artifact: android-debug-mcp-macos-x64
             suffix: ""
-          - os: macos-14
+          - os: macos-15
             artifact: android-debug-mcp-macos-arm64
             suffix: ""
           - os: ubuntu-latest
