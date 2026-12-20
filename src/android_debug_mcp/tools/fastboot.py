@@ -7,16 +7,21 @@
 - fastboot_reboot：**显式 target 必填**；裸 reboot 拒（R2）；target=edl 需 L3 二次审批。
 - fastboot_set_active：**默认禁止**（R2）；显式 security.allow_set_active=true 后按 L2 令牌。
 - recovery_sideload：`adb -s <serial> sideload <file>`（recovery 域）；L2 + 确认令牌；标 **unverified**。
-- recovery_screenshot：按设备 mode 分派（system→`screencap`；recovery→DRM 探针，帧落设备侧 `/tmp` 后 pull）；L0 只读；标 **unverified**（§12 泛化）。
+- recovery_screenshot：按设备 mode 分派（system→`screencap`；recovery→按 `recovery.capture.mode`
+  配置选通道：`skyward_capture`（设备侧 recovery 二进制内置帧缓冲截图子命令，raw RGBA→PNG，
+  帧落设备侧 `/tmp` 后 pull）/ `drm_probe`（drmscreen64 探针）；`auto` 先探测再择优、不可用回退探针）；
+  L0 只读；标 **unverified**（§12 泛化）。
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import re
 import struct
 import tempfile
 import time
+import uuid
 from typing import Any, Dict, List, Optional
 
 from ..errors import ErrorCode, MCPError
@@ -33,6 +38,7 @@ from ._common import (
     policy_engine,
     read_only_snapshot,
     require_mode_readonly,
+    run_shell,
     state_mgr,
 )
 
@@ -429,11 +435,14 @@ def recovery_sideload(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
 
 
 def recovery_screenshot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
-    """按设备当前 mode 分派：system→screencap；recovery→DRM 探针；其余→WRONG_MODE。
+    """按设备当前 mode 分派：system→screencap；recovery→按配置选截图通道；其余→WRONG_MODE.
 
     用户原始诉求：系统域与第三方 recovery 域都要能看当前屏幕。本工具为 L0 只读：
-    recovery 域复用 probe.capture_drm_frame（探针须已由 probe_push 就位，否则 TOOL_MISSING），
-    system 域直接 screencap（与 logs_screenshot 同构）。绝不假装成功。
+    - system 域直接 `screencap`（与 logs_screenshot 同构）。
+    - recovery 域按 `recovery.capture.mode` 配置选通道（`auto`=探测后择优、`skyward_capture`=强制
+      内置子命令、`drm_probe`=强制探针）；`skyward_capture` 复用设备侧 recovery 二进制内置的
+      帧缓冲截图子命令（raw RGBA→PNG），`drm_probe` 复用 probe.capture_drm_frame（探针须已由
+      probe_push 就位，否则 TOOL_MISSING）。绝不假装成功。
     """
     pull_local = arg_str(params, "pullLocal")
     max_width = arg_int(params, "maxWidth", default=None)
@@ -459,7 +468,7 @@ def recovery_screenshot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     if mode == "system":
         return _screencap_screenshot(ctx, serial, pull_local, display)
     if mode == "recovery":
-        return _probe_screenshot(ctx, serial, pull_local, max_width)
+        return _recovery_domain_screenshot(ctx, serial, pull_local, max_width)
     raise MCPError(
         ErrorCode.WRONG_MODE,
         f"recovery_screenshot 需域 ∈ {{system, recovery}}，当前 mode={mode}",
@@ -468,6 +477,46 @@ def recovery_screenshot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         level="L0",
         actionable="retryable",
     )
+
+
+def _recovery_domain_screenshot(ctx: Any, serial: str, pull_local: Optional[str],
+                                max_width: Optional[int]) -> Dict[str, Any]:
+    """recovery 域通道分派（`recovery.capture.mode` 配置驱动，不硬编码设备型号/名称）。
+
+    - `drm_probe`：强制探针通道（不经检测，不额外消耗一次 shell 往返）。
+    - `skyward_capture`：强制内置子命令通道；检测不可用 → `TOOL_MISSING`。
+    - `auto`：先探测，内置子命令可用则走它，否则回退探针通道。
+    - 取值非法 → 配置错误（`INVALID_ARG`，不新增错误码）。
+    """
+    capture_mode = str(ctx.config.get_policy("recovery.capture.mode")).strip().lower()
+    if capture_mode == "drm_probe":
+        return _probe_screenshot(ctx, serial, pull_local, max_width)
+    if capture_mode not in ("auto", "skyward_capture"):
+        raise MCPError(
+            ErrorCode.INVALID_ARG,
+            f"recovery.capture.mode 非法: {capture_mode!r}",
+            hint="配置应为 auto | skyward_capture | drm_probe（docs/CONFIG.md §2.7）",
+            evidence={"tool": "recovery_screenshot", "captureMode": capture_mode,
+                      "allowed": ["auto", "skyward_capture", "drm_probe"]},
+            level="L0",
+            actionable="blocker",
+        )
+    avail = skyward_capture_available(ctx, serial)
+    if avail["available"]:
+        return _skyward_screenshot(ctx, serial, pull_local, max_width)
+    if capture_mode == "skyward_capture":
+        cfg = _skyward_capture_config(ctx)
+        raise MCPError(
+            ErrorCode.TOOL_MISSING,
+            f"设备侧内置截图子命令不可用: {cfg['binary']} {cfg['subcommand']}",
+            hint="该 recovery 无此子命令；将 recovery.capture.mode 改为 auto 或 drm_probe 走探针通道",
+            evidence={"tool": "recovery_screenshot", "binary": cfg["binary"],
+                      "subcommand": cfg["subcommand"], "probe": avail},
+            level="L0",
+            actionable="retryable",
+        )
+    # mode=auto 且检测不可用 → 回退 drmscreen64 探针通道。
+    return _probe_screenshot(ctx, serial, pull_local, max_width)
 
 
 def _screencap_screenshot(ctx: Any, serial: str, pull_local: Optional[str], display: Optional[int]) -> Dict[str, Any]:
@@ -550,6 +599,167 @@ def _probe_screenshot(ctx: Any, serial: str, pull_local: Optional[str], max_widt
         "frameLayout": result.get("frameLayout"),
         "fbId": result["fbId"],
         "frame": result["frame"],
+    }
+
+
+# ---- recovery 域 skyward_capture 通道（设备侧 recovery 二进制内置帧缓冲截图子命令） ----
+
+def _skyward_capture_config(ctx: Any) -> Dict[str, str]:
+    """读取 skyward_capture 通道配置（一律经 get_policy，绝不写字面量）。"""
+    return {
+        "binary": str(ctx.config.get_policy("recovery.capture.binary")),
+        "subcommand": str(ctx.config.get_policy("recovery.capture.subcommand")),
+        "frame_prefix": str(ctx.config.get_policy("recovery.capture.frame_prefix")),
+        "remote_dir": str(ctx.config.get_policy("recovery.capture.remote_dir")).rstrip("/"),
+    }
+
+
+def skyward_capture_available(ctx: Any, serial: str) -> Dict[str, Any]:
+    """检测设备侧 recovery 二进制是否内置帧缓冲截图子命令 → `{available, reason}`。
+
+    检测法（真机已验证）：运行 `<binary> <subcommand> --help`；`exit_code == 0` 且
+    stdout 含帧前缀（如 `cap-`）→ 可用。子命令不存在时该调用退出码非 0（真机为 2）。
+    纯行为探测，不硬编码任何设备型号/名称。
+    """
+    cfg = _skyward_capture_config(ctx)
+    res = run_shell(ctx, serial, cfg["binary"], cfg["subcommand"], "--help", timeout_ms=None)
+    ok = res.exit_code == 0 and cfg["frame_prefix"] in (res.stdout or "")
+    reason = "" if ok else f"exit={res.exit_code}，stdout 不含 {cfg['frame_prefix']!r}"
+    return {"available": bool(ok), "reason": reason}
+
+
+def _skyward_frame_parse(stdout: str, frame_prefix: str) -> Optional[Dict[str, Any]]:
+    """从 capture 自报的 stdout 解析实际落盘帧路径与尺寸；解析不到返回 `None`。
+
+    stdout 形如 `<OUT>/cap-000.rgba 1080x2400 in 48 ms`。绝不硬编码文件名/尺寸；
+    解析失败由调用方转 `UNSUPPORTED`（不编造尺寸）。
+    """
+    prefix = re.escape(frame_prefix)
+    m = re.search(
+        rf"(?P<dir>\S+)/(?P<f>{prefix}\d{{3}}\.rgba)\s+(?P<w>\d+)x(?P<h>\d+)\s+in",
+        stdout or "",
+    )
+    if not m:
+        return None
+    return {
+        "remote": m.group("dir") + "/" + m.group("f"),
+        "width": int(m.group("w")),
+        "height": int(m.group("h")),
+    }
+
+
+def _skyward_cleanup(ctx: Any, serial: str, remote_dir: str) -> bool:
+    """尽力删除设备侧输出目录（`rm -r`，argv 数组，绝不拼 shell 串）。
+
+    失败只记录为 False，不影响已拉回的本地结果。
+    """
+    try:
+        res = run_shell(ctx, serial, "rm", "-r", remote_dir, timeout_ms=None)
+        return res.exit_code == 0
+    except Exception:
+        return False
+
+
+def _skyward_screenshot(ctx: Any, serial: str, pull_local: Optional[str],
+                        max_width: Optional[int]) -> Dict[str, Any]:
+    """recovery 域：设备侧 recovery 二进制内置帧缓冲截图通道（raw RGBA → PNG）。
+
+    调用签名 `recovery capture [--count N] [--interval MS] [--card PATH] <OUT>`；`<OUT>` 是
+    输出**目录**（recovery 态 `/sdcard` 未挂载、不可写，故落 `/tmp`）。帧为 **raw RGBA、
+    无文件头、无行 padding**（`pitch = width*4`）。尺寸**从 capture 自报的 stdout 解析**
+    （不硬编码 1080x2400）；解析失败 → `UNSUPPORTED`，绝不编造。像素通道序沿用
+    `probe.frame_layout`（默认 `rgbx`=R,G,B,X，与探针通道一致）。
+
+    返回键与 `_probe_screenshot` 一致（另加 `captureStdout`）；`fbId`/`frame` 对 skyward
+    通道不适用，恒为 `None`（两通道键集合一致，供消费方统一取用）。
+    """
+    from .probe import raw_to_png
+
+    cfg = _skyward_capture_config(ctx)
+    # 每次唯一输出目录，避免与旧帧冲突/覆盖。
+    out_dir = cfg["remote_dir"] + "_" + uuid.uuid4().hex[:8]
+    mk = run_shell(ctx, serial, "mkdir", "-p", out_dir, timeout_ms=None)
+    if mk.exit_code != 0:
+        raise MCPError(
+            ErrorCode.DEVICE_GONE,
+            f"创建设备侧输出目录失败（exit={mk.exit_code}）",
+            hint="检查 /tmp 是否可写；recovery 态 /sdcard 未挂载不可写",
+            evidence={"tool": "recovery_screenshot", "outDir": out_dir, "stderr": mk.stderr[:256]},
+            level="L0",
+            actionable="retryable",
+        )
+    argv = [cfg["binary"], cfg["subcommand"], "--count", "1", out_dir]
+    res = run_shell(ctx, serial, *argv, timeout_ms=None)
+    if res.exit_code != 0:
+        raise MCPError(
+            ErrorCode.BUSINESS_FAILURE,
+            f"capture 子命令执行失败（exit={res.exit_code}）",
+            hint="查看 stderr；确认该 recovery 二进制内置 capture 子命令",
+            evidence={"exitCode": res.exit_code, "argv": argv, "stderr": res.stderr[:512]},
+            level="L0",
+            actionable="retryable",
+        )
+    frame = _skyward_frame_parse(res.stdout, cfg["frame_prefix"])
+    if frame is None:
+        raise MCPError(
+            ErrorCode.UNSUPPORTED,
+            "capture stdout 未自报落盘帧（无法确定文件名与尺寸）",
+            hint="解析不到尺寸绝不编造；可将 recovery.capture.mode 改为 drm_probe 走探针通道",
+            evidence={"tool": "recovery_screenshot", "stdout": (res.stdout or "")[-512:]},
+            level="L0",
+            actionable="retryable",
+        )
+    if not pull_local:
+        fd, pull_local = tempfile.mkstemp(prefix="adm_rec_shot_", suffix=".png")
+        os.close(fd)
+        os.unlink(pull_local)
+    width, height = frame["width"], frame["height"]
+    pitch = width * 4  # 无行 padding
+    fd, raw_local = tempfile.mkstemp(prefix="adm_sky_frame_", suffix=".rgba")
+    os.close(fd)
+    try:
+        pull = ctx.transport.pull(serial, frame["remote"], raw_local, timeout_ms=None)
+        if pull.exit_code != 0:
+            raise MCPError(
+                ErrorCode.DEVICE_GONE,
+                "帧拉取失败",
+                hint="检查设备可达性与落盘路径",
+                evidence={"remote": frame["remote"], "stderr": pull.stderr[:256]},
+                level="L0",
+                actionable="retryable",
+            )
+        with open(raw_local, "rb") as handle:
+            raw = handle.read()
+        frame_layout = str(ctx.config.get_policy("probe.frame_layout")).strip().lower()
+        png = raw_to_png(
+            raw, width, height, pitch, bpp=32, max_width=max_width, frame_layout=frame_layout,
+        )
+    finally:
+        try:
+            os.unlink(raw_local)
+        except OSError:
+            pass
+    with open(pull_local, "wb") as handle:
+        handle.write(png)
+    # pull 成功后尽力删除设备侧输出目录；清理失败只记录，不影响成功结果。
+    remote_cleanup_ok = _skyward_cleanup(ctx, serial, out_dir)
+    out_w, out_h = struct.unpack(">II", png[16:24])
+    return {
+        "localPath": pull_local,
+        "bytes": os.path.getsize(pull_local),
+        "width": out_w,
+        "height": out_h,
+        "remoteTmp": frame["remote"],
+        "remoteCleanupOk": remote_cleanup_ok,
+        "channel": "skyward_capture",
+        "verified": False,
+        "pitch": pitch,
+        "bpp": 32,
+        "pixelFormat": f"{frame_layout.upper()}8888",
+        "frameLayout": frame_layout,
+        "fbId": None,
+        "frame": None,
+        "captureStdout": res.stdout,
     }
 
 

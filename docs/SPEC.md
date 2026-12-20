@@ -339,35 +339,54 @@
 
 #### `recovery_screenshot`
 - **用途**：**按设备当前 mode 分派**查看当前画面：`system` 域走标准 `screencap`（与 `logs_screenshot` 同构）；
-  **recovery 域**走设备侧 **DRM 探针**通道（recovery 无 `screencap`、通常也无 fbdev）。
+  **recovery 域**按 `recovery.capture.mode` 配置选通道：`skyward_capture`（设备侧 recovery 二进制内置
+  帧缓冲截图子命令，raw RGBA→PNG）或 **DRM 探针**通道（recovery 无 `screencap`、通常也无 fbdev）。
   `recovery_screenshot` 是**统一入口**，覆盖「系统域 + 第三方 recovery 域」两种场景（用户明确要求）。
 - **命名理由**：recovery 域没有 `screencap`、通常也没有 fbdev（`/dev/fb0`），画面来自 **DRM/KMS**
-  （现代设备高通 `msm_drm`/DPU，`/dev/dri/card0`）；唯一通道是**设备侧静态探针**读 DRM 帧缓冲，
+  （现代设备高通 `msm_drm`/DPU，`/dev/dri/card0`）；唯一通道是**设备侧读回 scanout 帧**，
   机制与 `logs_screenshot` 完全不同，故独立成工具。
-- **实现通道（按优先级，探测校正）**：① DRM 探针（`probe_*` 推送的静态二进制；**已验证路径**：
+- **实现通道（按优先级，配置驱动 + 探测校正）**：
+  ① **skyward_capture**（`recovery.capture.mode=auto|skyward_capture`）：Skyward 系 recovery 的
+  `recovery` 二进制**内置** `capture` 子命令（`recovery capture [--count N] [--interval MS]
+  [--card PATH] <OUT>`；`<OUT>` 是输出**目录**，默认 `--card /dev/dri/card0`=DRM/KMS）；
+  输出 **raw RGBA** `cap-000.rgba` 起递增，**无 PNG/JPEG 封装、无文件头、无行 padding**
+  （1080×2400×4=10,368,000 B/帧）。检测 = 运行 `<binary> <subcommand> --help`：`exit_code==0`
+  且 stdout 含帧前缀（`cap-`）即可用（子命令不存在时退出码非 0，真机为 2）。尺寸**从 capture
+  自报的 stdout 解析**（形如 `<OUT>/cap-000.rgba 1080x2400 in 48 ms`），**绝不硬编码**；解析不到
+  → `UNSUPPORTED`。帧落设备侧 `/tmp`（recovery 态 `/sdcard` 未挂载、不可写）。`auto` 时探测可用
+  则走此通道，否则回退 ②。
+  ② **DRM 探针**（`recovery.capture.mode=drm_probe` 或 `auto` 时 skyward 不可用；**已验证路径**：
   `GETCRTC`/`GETPLANE` 枚举 plane→crtc→活动 `fb_id` → **legacy `GETFB`(0xAD)** → `PRIME_HANDLE_TO_FD` →
   `mmap` dma-buf fd 读回；`GETFB2`(0xCE) 在 msm/DPU 返回 `EINVAL`，**不可作主路径**；`fb_id` 不稳定
   （TWRP 持续重提交），**每次截图须重新枚举 + 有限重试**；`/dev/dri/card0` 的 `read()` 阻塞，唯一读回
-  途径是 mmap PRIME fd；需 `CAP_SYS_ADMIN` 或 DRM master，recovery `su` 已具备）② fbdev 回落
-  （读 `/dev/fb0`，仅支持 fbdev 的老 recovery）③ 均不可用 → `UNSUPPORTED` + `hint`
-  （改用 TWRP GUI 手动截图 / `logs_screenshot` 在 system 域）。
+  途径是 mmap PRIME fd；需 `CAP_SYS_ADMIN` 或 DRM master，recovery `su` 已具备）
+  ③ fbdev 回落（读 `/dev/fb0`，仅支持 fbdev 的老 recovery）
+  ④ 均不可用 → `UNSUPPORTED` + `hint`（改用 TWRP GUI 手动截图 / `logs_screenshot` 在 system 域）。
 - **参数**：`pullLocal`（`?`，本地保存路径，缺省自动生成）、`maxWidth`（integer，`?`，等比缩放到最大宽）。
-- **返回**：`{ localPath, bytes, width, height, channel, verified }`；`channel` ∈ {`drm_probe`,`screencap`}，
-  `verified` 恒 `false`（unverified，§12）。`fbdev` 回落**未实现**（真机无 `/dev/fb0`；如遇支持 fbdev 的老 recovery，
-  按 §2.4 通道②另行扩展）。
-- **可能错误**：`WRONG_MODE`（不在 system/recovery/sideload 域）、`UNSUPPORTED`（无可用通道或读回受限）、
-  `TOOL_MISSING`（recovery 域探针缺失）、`DEVICE_GONE`。
-- **前置条件**：域 ∈ {system, recovery, sideload}。
+- **返回**：`{ localPath, bytes, width, height, channel, verified }`；`channel` ∈
+  {`skyward_capture`,`drm_probe`,`screencap`}，`verified` 恒 `false`（unverified，§12）。
+  skyward_capture 额外返回 `{pitch, bpp, pixelFormat, frameLayout, remoteTmp, remoteCleanupOk,
+  captureStdout}`，且 `fbId`/`frame` 恒 `None`（不适用，与 `drm_probe` 键集合一致供消费方统一取用）。
+  `fbdev` 回落**未实现**（真机无 `/dev/fb0`；如遇支持 fbdev 的老 recovery，按 §2.4 通道③另行扩展）。
+- **可能错误**：`WRONG_MODE`（不在 system/recovery 域）、`UNSUPPORTED`（无可用通道或读回受限、
+  skyward stdout 未自报尺寸）、`TOOL_MISSING`（recovery 域探针缺失 / skyward 强制模式子命令不可用）、
+  `BUSINESS_FAILURE`（skyward capture 执行失败）、`INVALID_ARG`（`recovery.capture.mode` 配置非法）、
+  `DEVICE_GONE`。
+- **前置条件**：域 ∈ {system, recovery}。
 - **审批级**：**L0 只读**（不改设备状态）。**dry-run**：`—`。
-- **硬约束（如实）**：读不回 scanout 帧**必须** `UNSUPPORTED`，**绝不**返回全黑/空白图冒充成功。
+- **硬约束（如实）**：读不回 scanout 帧**必须** `UNSUPPORTED`，**绝不**返回全黑/空白图冒充成功；
+  skyward 尺寸未从 stdout 解析到**绝不编造**。
 - **状态标注（如实）**：recovery 域 DRM 探针已在 `<serial_A>`（MIX4 / odin）与 `<serial_B>`（15 Ultra /
   xuanyuan）两台真机**端到端验证读回成功**（TWRP 界面；1080×2400 与 1440×3200、`fbId=59`、
-  `pitch=4352`、内存序 `RGBX8888`=R,G,B,X、`getfb2`=EINVAL）；像素通道序由 `probe.frame_layout`
-  配置（默认 `rgbx`，`bgrx` 为可切换备选），两机图标色（WLAN 蓝 / 清除数据红 / 安装绿 / 恢复紫）
-  与真机目视一致；
+  `pitch=4352`、内存序 `RGBX8888`=R,G,B,X、`getfb2`=EINVAL）；skyward_capture 通道已在 `<serial_A>`
+  真机验证（`recovery capture --count 1` → stdout 自报 `cap-000.rgba 1080x2400 in 48 ms`、
+  10368000 B、像素内存序 R,G,B,A 且 A=FF，见 `probes/skyward_capture_findings.md`）；像素通道序由
+  `probe.frame_layout` 配置（默认 `rgbx`，`bgrx` 为可切换备选），两机图标色（WLAN 蓝 / 清除数据红 /
+  安装绿 / 恢复紫）与真机目视一致（见 §R5 修订）；
   **建议保持 `unverified`**（§12 泛化规则）以便**其它设备复验**——不同驱动/内核读回路径可能不同；
   首次在其它设备使用请自行确认。system 域 `screencap` 路径**未在真机验证**（需 system 域设备）。
-- **实现阶段**：**Phase 2 已实现**（system→`screencap`；recovery→DRM 探针）。
+- **实现阶段**：**Phase 2 已实现**（system→`screencap`；recovery→配置驱动：`skyward_capture` +
+  `drm_probe` 双通道）。
 
 #### `logs_screenrecord`
 - **用途**：录屏（`screenrecord`），后台跑、定时停止。
@@ -1266,7 +1285,16 @@ while attempts < max_attempts:
 | U5 | 主机/设备侧 `fastboot oem` 子命令面 | 因厂商而异，无通用证据 | **unknown** | **默认全禁**（`forbidden_fastboot_sub`）；要开启需用户显式配置并自担风险 |
 | U6 | 引导链刷写对普通用户的风险面 | 无实测、后果不可逆（变砖） | **未解且高风险** | 默认禁（`allow_bootloader_flash=false`）；解锁需**用户显式开关** + 确认令牌 + 备份 |
 | U7 | 9008/EDL 事实来源权威性 | 无 AOSP 官方文档；仅行业通行认知（CSDN 等，标注 AI 创作） | **非官方，采信需谨慎** | 规格中已标注「行业通行认知，非 AOSP 官方文档」（§1.5/§5.2）；不把单一来源当权威；实现**不依赖**未验证的厂商细节（firehose 文件名、免授权引导等仅作提示） |
-| U8 | **recovery 域截图**（`recovery_screenshot`）：recovery 无 `screencap`/fbdev，画面来自 DRM/KMS（高通 `msm_drm`/DPU，`/dev/dri/card0`）；读回 scanout 帧**无标准 API，但 legacy `GETFB`(0xAD) 路径已真机验证可行**（`GETFB2`(0xCE) 在 msm/DPU 返回 `EINVAL`） | 真机只读探测（<serial_A>，recovery）：`screencap`/`screenshot`/`fbcat`/`minui` 均不存在；`/dev/fb0`、`/dev/graphics/*` 不存在；`/sys/class/drm` 仅 card0/`card0-DSI-1`(connected)/`sde-crtc-0/1`/`renderD128`（**无 `card0-plane*`**）；`/sys/kernel/debug` 不存在 | **已真机验证读回成功（<serial_A> 与 <serial_B> 双机）；建议保持 `unverified`（§12）以便其它设备复验** | Phase 1 注册返回 `NOT_IMPLEMENTED`；Phase 2 探针路径**已证可行**：plane 63→crtc 132→fb_id 59→`GETFB`→`PRIME_HANDLE_TO_FD`→`mmap`，1080×2400×4=10,444,800 B，内存序 `RGBX8888`=R,G,B,X（`probe.frame_layout=rgbx`，旧 BGRX 假设会把蓝/红图标读成橙/蓝——见 §R5 修订）/`pitch=4352`，拉回 `probes/color_mix4.png`、`color_15ultra.png` 目视确认为 **Skyward TWRP 界面且颜色与真机一致**；**每次截图须重枚举 fb_id + 有限重试**（TWRP 持续重提交）；`/dev/dri/card0` 的 `read()` 阻塞，唯一读回=mmap PRIME fd；需 `CAP_SYS_ADMIN`（recovery `su` 具备）；读不回**必须** `UNSUPPORTED`（**绝不**返回全黑/空白图冒充成功）；替代：TWRP GUI 手动截图、`logs_screenshot`（system 域） |
+| U8 | **recovery 域截图**（`recovery_screenshot`）：recovery 无 `screencap`/fbdev，画面来自 DRM/KMS（高通 `msm_drm`/DPU，`/dev/dri/card0`）；读回 scanout 帧**无标准 API，但 legacy `GETFB`(0xAD) 路径已真机验证可行**（`GETFB2`(0xCE) 在 msm/DPU 返回 `EINVAL`） | 真机只读探测（<serial_A>，recovery）：`screencap`/`screenshot`/`fbcat`/`minui` 均不存在；`/dev/fb0`、`/dev/graphics/*` 不存在；`/sys/class/drm` 仅 card0/`card0-DSI-1`(connected)/`sde-crtc-0/1`/`renderD128`（**无 `card0-plane*`**）；`/sys/kernel/debug` 不存在 | **已真机验证读回成功（<serial_A> 与 <serial_B> 双机）；建议保持 `unverified`（§12）以便其它设备复验** | Phase 1 注册返回 `NOT_IMPLEMENTED`；Phase 2 探针路径**已证可行**：plane 63→crtc 132→fb_id 59→`GETFB`→`PRIME_HANDLE_TO_FD`→`mmap`，1080×2400×4=10,444,800 B，内存序 `RGBX8888`=R,G,B,X（`probe.frame_layout=rgbx`，旧 BGRX 假设会把蓝/红图标读成橙/蓝——见 §R5 修订）/`pitch=4352`，拉回 `probes/color_mix4.png`、`color_15ultra.png` 目视确认为 **Skyward TWRP 界面且颜色与真机一致**；**每次截图须重枚举 fb_id + 有限重试**（TWRP 持续重提交）；`/dev/dri/card0` 的 `read()` 阻塞，唯一读回=mmap PRIME fd；需 `CAP_SYS_ADMIN`（recovery `su` 具备）；读不回**必须** `UNSUPPORTED`（**绝不**返回全黑/空白图冒充成功）；**新通道（skyward_capture）**：Skyward 系 recovery 的 `recovery` 二进制**内置** `capture` 子命令（`recovery capture [--count N] [--interval MS] [--card PATH] <OUT>`，输出 raw RGBA `cap-000.rgba` 起递增、无文件头/无行 padding），已真机验证（`<serial_A>` 1080×2400、10368000 B，stdout 自报 `cap-000.rgba 1080x2400 in 48 ms`，见 `probes/skyward_capture_findings.md`）；`recovery.capture.mode` 配置驱动：`auto`（先探测 `--help` 的 exit 0 + stdout 含 `cap-`，可用则走该通道、否则回退 DRM 探针）/`skyward_capture`（强制，不可用→`TOOL_MISSING`）/`drm_probe`（强制探针）；尺寸**从 stdout 解析**，绝不硬编码；帧落 `/tmp`（recovery 态 `/sdcard` 未挂载不可写）；替代：TWRP GUI 手动截图、`logs_screenshot`（system 域） |
+
+> **§R5 修订（帧通道内存序，`frame_layout`）**：recovery 帧缓冲在设备内存中按 **R,G,B,X** 存储
+> （Qualcomm msm_drm/DPU scanout），旧假设按 B,G,R,X（XRGB8888 惯例）读会导致 **R↔B 对调**
+> （蓝/红图标读成橙/蓝）。legacy `GETFB`/内置 capture 均**不报 fourcc**，只能按目视证据确定内存序；
+> 故 `probe.frame_layout`（默认 `rgbx`=R,G,B,X，`bgrx`=B,G,R,X 为可切换备选）决定两通道共同的
+> 像素通道序，**已在 `<serial_A>`（MIX4）与 `<serial_B>`（15 Ultra）双 recovery 真机目视验证**
+> （WLAN 蓝、清除数据红、安装绿、恢复紫，与真机一致）；若在其它设备发现色彩对调（蓝↔橙、红↔蓝），
+> 改配置键即可，勿改代码。skyward_capture 通道沿用同一 `probe.frame_layout`（内存序 R,G,B,A、A=FF，
+> 与探针通道 `rgbx` 布局一致，丢弃第 4 字节=alpha 得正确 RGB）。
 
 > 蜂窝专属未解项（modem QMI 端口漂移、PS attach 根因、IPA ioctl 子命令、`mux_id` 取值、
 > `IFLA_RMNET_FLAGS` 实测配对、recovery 自动离开触发、`WDS 0x00af` 结果、`qrtr_lookup 0xffe4` 语义、

@@ -87,6 +87,27 @@ remote_binary = "drmscreen64"
 #   bgrx = 内存序 B,G,R,X（XRGB8888 惯例；保留为可切换选项，不写死第二种猜测）
 frame_layout = "rgbx"
 
+# ---- §4.6 recovery 域截图通道选择（§2.10 recovery_screenshot 的 recovery 分支）----
+[recovery.capture]
+# 通道选择：
+#   auto            = 先探测设备侧 recovery 二进制是否内置帧缓冲截图子命令；可用则走该通道，
+#                     不可用回退 drm_probe（drmscreen64 探针，须先 probe_push 就位）。
+#   skyward_capture = 强制走内置子命令通道（不可用 → TOOL_MISSING）。
+#   drm_probe       = 强制走 drmscreen64 探针（不经检测，不额外消耗一次 shell 往返）。
+mode = "auto"
+# 内置子命令所在的二进制（该 recovery 的截图是 recovery 本体的一个子命令，**不是独立二进制**；
+# 证据见 probes/skyward_capture_findings.md）。
+binary = "/system/bin/recovery"
+# 子命令名。检测法 = 运行 `<binary> <subcommand> --help`：退出码 0 且 stdout 含 frame_prefix 即可用
+# （子命令不存在时该调用退出码非 0，真机为 2）。不硬编码任何设备型号/名称，纯行为探测。
+subcommand = "capture"
+# 帧落盘文件名前缀（形如 `cap-000.rgba` 递增）。用于**检测**（stdout 是否含此前缀）与
+# **从 capture 自报的 stdout 解析实际落盘文件名与尺寸**（不硬编码尺寸）。
+frame_prefix = "cap-"
+# 帧输出目录前缀：实际目录 = `remote_dir + "_" + uuid4 前 8 位`（每次唯一，避免与旧帧冲突/覆盖）。
+# recovery 态 `/sdcard` 未挂载、不可写，必须落 `/tmp`（tmpfs，恒可用）。
+remote_dir = "/tmp/.adm_sky_cap"
+
 # ---- §4.7 recovery 域触摸注入（§2.8 recovery_input）----
 [recovery.input]
 # swipe 缺省时长（ms）；tap 不使用。阈值一律经 get_policy，不在产品代码写字面量。

@@ -191,7 +191,7 @@ python -m android_debug_mcp.server
 | 工具 | 审批级 | 阶段 | 说明 |
 |---|---|---|---|
 | `recovery_sideload` | L2 | P1 | `adb sideload`（L2 + 确认令牌，默认 dry-run）；**unverified**（标准 AOSP 命令，本项目未实测） |
-| `recovery_screenshot` | L0 | P2 | recovery 域截图（DRM 探针）；真机已验证（`channel=drm_probe`、1080x2400） |
+| `recovery_screenshot` | L0 | P2 | recovery 域截图，通道由 `recovery.capture.mode` 配置驱动：`skyward_capture`（设备侧 `recovery` 二进制内置帧缓冲截图子命令，raw RGBA→PNG）/ `drm_probe`（drmscreen64 探针）；`auto`=探测后择优、不可用回退探针。两通道真机已验证（1080x2400） |
 | `recovery_input` | L2 | P2 | recovery 域触摸注入（`sendevent`）：`tap`/`swipe`，显示坐标 + 动态标定（轴 max/显示分辨率），dry-run 取令牌；真机已验证滚动；动作项点击未做（避免破坏性） |
 
 ### 3.10 edl 族（7）—— Phase 2 已实现
@@ -258,7 +258,7 @@ python -m android_debug_mcp.server
 |---|---|
 | `edl/*`（7 个） | **Phase 2 已实现**：9008 为独立 USB 传输；无 9008 设备时 `edl_detect` 返回 `EDL_UNAVAILABLE`（优雅降级） |
 | `probe/*`（3 个） | **Phase 2 已实现**：设备侧静态二进制探针 |
-| `recovery_screenshot` | **Phase 2 已实现**：DRM 探针通道；**真机已验证**（`channel=drm_probe`、1080x2400） |
+| `recovery_screenshot` | **Phase 2 已实现**：`skyward_capture`（内置 capture 子命令）+ `drm_probe`（DRM 探针）双通道，`recovery.capture.mode` 配置驱动；**真机已验证**（1080x2400，证据 `probes/skyward_capture_findings.md`） |
 | `recovery_input` | **Phase 2 已实现**：`sendevent` 触摸注入（L2）；**真机已验证**滚动；动作项点击未做 |
 | `recovery_sideload` | 实现（L2 + 确认令牌，默认 dry-run）——但 **unverified** |
 | 其余 44 个 | 真实实现 |

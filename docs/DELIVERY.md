@@ -26,7 +26,7 @@
 | 类别 | 路径 | 说明 |
 |---|---|---|
 | 源码 | `src/android_debug_mcp/` | `errors/config/exec/transport/registry/server/state/policy` + `edl_transport.py`、`edl_protocol.py`、`tools/`（53 工具，11 族） |
-| 单元测试 | `tests/unit/` | 288 个，全绿（见 §4.1） |
+| 单元测试 | `tests/unit/` | 308 个，全绿（见 §4.1） |
 | 集成测试 | `tests/integration/test_integration_device.py` | 真机 live 断言（见 §4.2） |
 | 规格 | `docs/SPEC.md` | §2 工具清单 / §3 错误码 / §4 策略 / §5 状态矩阵 / §8 三道闸 / §16 文案 |
 | 配置说明 | `docs/CONFIG.md` | 所有可调项 |
@@ -83,11 +83,11 @@
 `& $env:MIMO_PYTHON -m unittest discover -s tests/unit`（`-s tests/unit`，不加 `-t .`）：
 
 ```
-Ran 288 tests in 19.841s
+Ran 308 tests in 18.008s
 OK
 ```
 
-覆盖：错误码、红线白名单、策略默认值、状态判别、退避算法、传输层故障白名单、EDL 协议解析、多设备串口解析、帧通道序重排（rgbx/bgrx 双布局 + 非法值 + 配置透传）。
+覆盖：错误码、红线白名单、策略默认值、状态判别、退避算法、传输层故障白名单、EDL 协议解析、多设备串口解析、帧通道序重排（rgbx/bgrx 双布局 + 非法值 + 配置透传）、`skyward_capture` 通道（stdout 解析 / 检测 / 配置分派 / 错误路径 / 端到端）。
 
 ### 4.2 集成测试（真机）
 
@@ -176,6 +176,35 @@ SMOKE_RESULT: PASS
 
 ---
 
+### 4.7 `skyward_capture` 截图通道（设备侧内置帧缓冲截图）
+
+**背景**：Skyward 系 recovery 的帧缓冲截图**不是独立二进制**，而是 `/system/bin/recovery`（`skyward 0.6.1`）
+**本体的子命令 `capture`**——`recovery capture [--count N] [--interval MS] [--card PATH] <OUT>`，
+`<OUT>` 是输出**目录**，`--card` 默认 `/dev/dri/card0`（DRM/KMS；设备上无 fbdev 节点）。输出为
+**raw RGBA** `cap-000.rgba` 起递增（无 PNG/JPEG 封装、无文件头、无行 padding）。
+
+**实现**（配置驱动，保留探针作回退）：
+- `defaults.toml` 新增 `[recovery.capture]`：`mode="auto"`（`auto|skyward_capture|drm_probe`）、
+  `binary="/system/bin/recovery"`、`subcommand="capture"`、`frame_prefix="cap-"`、
+  `remote_dir="/tmp/.adm_sky_cap"`。
+- `fastboot.py`：`skyward_capture_available(ctx, serial)` 检测（运行 `<binary> <subcommand> --help`，
+  `exit_code==0` 且 stdout 含帧前缀即可用；子命令不存在时退出码非 0，真机为 2）+ `_skyward_screenshot`
+  （`mkdir -p <唯一目录>` → `capture --count 1` → **从 stdout 解析落盘文件名与尺寸**（绝不硬编码）→
+  `pull` → `raw_to_png(pitch=w*4, frame_layout=probe.frame_layout)` → `rm -r` 清理目录）。
+- 分派：`auto` 探测可用则走 skyward、不可用回退 `_probe_screenshot`（DRM 探针）；`skyward_capture`
+  不可用→`TOOL_MISSING`；`drm_probe` 强制探针；非法→`INVALID_ARG`。返回键与 `drm_probe` 一致
+  （另加 `captureStdout`；`fbId`/`frame` 恒 `None`，两通道键集合一致）。
+
+**真机验证**（证据 `probes/skyward_capture_findings.md`，已去敏化）：`<serial_A>`（Mi MIX4，Skyward
+recovery）执行 `recovery capture --count 1 /tmp/sky_cap_test` → 退出码 0、stdout 自报
+`/tmp/sky_cap_test/cap-000.rgba 1080x2400 in 48 ms`、落盘 10368000 字节（=1080×2400×4，精确吻合）、
+raw 非 PNG/JPEG、首字节 `F3F3F3FF`（R,G,B,A 且 A=FF，与 `rgbx` 布局一致）。
+
+**单测**：`TestSkywardCapture`（stdout 解析、检测、分派、错误路径、端到端）共 20 项；**单测 308 全绿**
+（基线 288 + 新增 20）。
+
+---
+
 ## 5. 多设备支持（本次新增）
 
 - 新错误码 `MULTIPLE_DEVICES`（第 27 个，`actionable=blocker`，不在 `TRANSPORT_LAYER_CODES`）。
@@ -229,6 +258,7 @@ TOOLS 53
 |---|---|---|
 | system 域 `screencap` 真机路径 | **已验证** | `recovery_screenshot serial=<serial_B>` → `channel=screencap`、1128265 B、1080x2400 |
 | recovery 域截图（DRM 探针） | **已验证（双机）** | `channel=drm_probe`，MIX4 1080×2400 与 15 Ultra 1440×3200，GETFB/PRIME/mmap/dump 全链路真机 |
+| recovery 域截图（`skyward_capture` 内置 capture） | **已验证** | `recovery capture --count 1` 于 <serial_A>（Skyward recovery）→ 退出码 0、stdout 自报 `cap-000.rgba 1080x2400 in 48 ms`、10368000 B raw RGBA（A=FF）、像素内存序 R,G,B,A；证据 `probes/skyward_capture_findings.md` |
 | 截图**颜色通道序** | **已验证（双机）** | `rgbx`（内存序 R,G,B,X）在 MIX4 与 15 Ultra 上均与真机显示一致（蓝 WLAN / 红 清除数据 / 绿 安装 / 紫 恢复）；旧 `bgrx` 假设两机均复现 R↔B 对调。见 §4.6 |
 | 多设备枚举与歧义拒绝 | **已验证** | `device_list` 双设备、无 serial → `MULTIPLE_DEVICES` |
 | `recovery_input` 滚动注入 | **已验证** | dry-run(L2)→令牌→执行 `injected=true`；垂直滚动屏幕变化（前后截图）；动态 scale 发现 |

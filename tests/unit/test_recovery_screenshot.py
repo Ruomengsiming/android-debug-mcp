@@ -9,6 +9,7 @@
 """
 
 import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -70,6 +71,21 @@ for k in range(0, 600, 3):          # 第 1 行插入黑"文字"像素（首行�
     FRAME_BYTES[off + 2] = 0x00
     FRAME_BYTES[off + 3] = 0xFF
 FRAME_RAW = bytes(FRAME_BYTES)
+
+# ---- skyward_capture 通道夹具（证据：probes/skyward_capture_findings.md，已去敏化） ----
+# auto 模式下检测不可用：子命令不存在 → 退出码非 0（真机为 2）。
+DETECT_UNAVAILABLE = ExecResult(2, "", "error: unrecognized subcommand 'capture'")
+# capture 自报 stdout（形如 `<OUT>/cap-000.rgba 1080x2400 in 48 ms`），非硬编码尺寸。
+SKY_STDOUT = "/tmp/.adm_sky_cap_0a1b2c3d/cap-000.rgba 1080x2400 in 48 ms\n"
+SKY_W, SKY_H = 1080, 2400
+# 一帧 raw RGBA（无文件头、无行 padding）：pitch = width*4 = 4320。
+SKY_FRAME_RAW = bytearray([0xF3, 0xF3, 0xF3, 0xFF] * (SKY_W * SKY_H))
+for k in range(0, 600, 4):  # 第 1 行插一段黑"文字"像素（使内容非均匀，模拟真实界面）
+    off = SKY_W * 4 + k
+    SKY_FRAME_RAW[off] = 0x00
+    SKY_FRAME_RAW[off + 1] = 0x00
+    SKY_FRAME_RAW[off + 2] = 0x00
+SKY_FRAME_RAW = bytes(SKY_FRAME_RAW)
 
 
 class FakeConfig:
@@ -165,11 +181,15 @@ def _tiny_png():
 
 
 def _frame_out_path(t):
-    """recovery 截图链路中传给探针的帧落盘路径（argv 数组，绝不拼 shell 串）。"""
+    """recovery 截图链路中传给探针的帧落盘路径（argv 数组，绝不拼 shell 串）。
+
+    仅匹配探针输出（`*.raw`），避免误匹配 skyward_capture 通道的检测（`capture --help`）
+    与输出目录（`mkdir -p`）等其它 shell 调用。
+    """
     for c in t.calls:
         if c[0] == "run_adb":
             args = c[1]
-            if args[2:3] == ["shell"] and args[3] != "rm":
+            if args[2:3] == ["shell"] and args[3] != "rm" and str(args[4]).endswith(".raw"):
                 return args[4]
     return None
 
@@ -330,6 +350,7 @@ class TestRecoveryScreenshotDispatch(unittest.TestCase):
         t = FakeTransport(
             mode="recovery",
             run_results=[
+                DETECT_UNAVAILABLE,                                  # 内置子命令检测（不可用→回退）
                 ExecResult(0, "exists=1\nexec=1\nuname_m=aarch64\n", ""),  # present check
                 ExecResult(0, REAL_STDOUT, ""),                              # probe run
             ],
@@ -349,7 +370,10 @@ class TestRecoveryScreenshotDispatch(unittest.TestCase):
     def test_recovery_mode_missing_probe_tool_missing(self):
         t = FakeTransport(
             mode="recovery",
-            run_results=[ExecResult(0, "exists=0\nexec=0\nuname_m=aarch64\n", "")],
+            run_results=[
+                DETECT_UNAVAILABLE,
+                ExecResult(0, "exists=0\nexec=0\nuname_m=aarch64\n", ""),
+            ],
         )
         ctx = make_ctx(transport=t)
         with self.assertRaises(MCPError) as cm:
@@ -380,6 +404,7 @@ class TestRecoveryScreenshotDispatch(unittest.TestCase):
         t = FakeTransport(
             mode="recovery",
             run_results=[
+                DETECT_UNAVAILABLE,
                 ExecResult(0, "exists=1\nexec=1\nuname_m=aarch64\n", ""),
                 ExecResult(0, fail_stdout, ""),
             ],
@@ -416,6 +441,7 @@ class TestRecoveryFrameToTmp(unittest.TestCase):
         t = FakeTransport(
             mode="recovery",
             run_results=run_results or [
+                DETECT_UNAVAILABLE,                                          # 内置子命令检测
                 ExecResult(0, "exists=1\nexec=1\nuname_m=aarch64\n", ""),  # present check
                 ExecResult(0, REAL_STDOUT, ""),                              # probe run
             ],
@@ -455,6 +481,7 @@ class TestRecoveryFrameToTmp(unittest.TestCase):
     def test_cleanup_failure_does_not_fail_screenshot(self):
         """清理失败仅记录，不把成功结果改成错误。"""
         t, ctx = self._ctx(run_results=[
+            DETECT_UNAVAILABLE,
             ExecResult(0, "exists=1\nexec=1\nuname_m=aarch64\n", ""),
             ExecResult(0, REAL_STDOUT, ""),
             ExecResult(1, "", "rm: applet not found"),
@@ -580,6 +607,234 @@ class TestProbeCollect(unittest.TestCase):
         self.assertEqual(result["frameLayout"], "bgrx")
         self.assertEqual(result["pixelFormat"], "BGRX8888")
         self.assertTrue(os.path.exists(result["localPath"]))
+
+
+class TestSkywardCapture(unittest.TestCase):
+    """skyward_capture 通道：stdout 解析 / 检测 / 分派 / 错误路径 / 端到端。"""
+
+    # ---- ① stdout 解析（含/不含、异常） ----
+
+    def test_frame_parse(self):
+        """从 capture 自报 stdout 解析落盘路径与尺寸（不硬编码 1080x2400）。"""
+        frame = fastboot._skyward_frame_parse(SKY_STDOUT, "cap-")
+        self.assertEqual(frame["remote"], "/tmp/.adm_sky_cap_0a1b2c3d/cap-000.rgba")
+        self.assertEqual((frame["width"], frame["height"]), (SKY_W, SKY_H))
+
+    def test_frame_parse_increment_index(self):
+        """cap- 索引递增（cap-007）与不同尺寸都能解析。"""
+        frame = fastboot._skyward_frame_parse("/tmp/x/cap-007.rgba 1440x3200 in 61 ms\n", "cap-")
+        self.assertEqual(frame["remote"], "/tmp/x/cap-007.rgba")
+        self.assertEqual((frame["width"], frame["height"]), (1440, 3200))
+
+    def test_frame_parse_no_match_returns_none(self):
+        """解析不到 → None（调用方 UNSUPPORTED，绝不编造尺寸）。"""
+        for out in ("", "error: capture failed\n", "/tmp/x/cap-000.rgba 1080x2400\n",
+                    "cap-000.rgba 1080x2400 in 48 ms\n"):
+            with self.subTest(out=out):
+                self.assertIsNone(fastboot._skyward_frame_parse(out, "cap-"))
+
+    def test_frame_parse_respects_configured_prefix(self):
+        """frame_prefix 来自配置（非写死 `cap-`）：自定义前缀可解析，且不误配其它前缀。"""
+        self.assertEqual(
+            fastboot._skyward_frame_parse("/tmp/x/sh-000.rgba 640x400 in 12 ms\n", "sh-")["width"], 640
+        )
+        self.assertIsNone(fastboot._skyward_frame_parse("/tmp/x/sh-000.rgba 640x400 in 12 ms\n", "cap-"))
+
+    # ---- ② 检测可用/不可用 ----
+
+    def _detect(self, result):
+        t = FakeTransport(mode="recovery", run_results=[result])
+        return t, make_ctx(transport=t)
+
+    def test_detect_available_exit0_with_prefix(self):
+        """exit 0 且 stdout 含帧前缀 → 可用；argv 为参数数组（绝不拼 shell 串）。"""
+        t, ctx = self._detect(ExecResult(0, "Save ... as raw RGBA files cap-000.rgba onwards\n", ""))
+        avail = fastboot.skyward_capture_available(ctx, "S1")
+        self.assertTrue(avail["available"])
+        self.assertEqual(avail["reason"], "")
+        self.assertEqual(
+            t.calls[0][1],
+            ["-s", "S1", "shell", "/system/bin/recovery", "capture", "--help"],
+        )
+
+    def test_detect_unavailable_nonzero_exit(self):
+        """子命令不存在 → 退出码非 0（真机 2）→ 不可用。"""
+        t, ctx = self._detect(ExecResult(2, "", "error: unrecognized subcommand 'capture'"))
+        avail = fastboot.skyward_capture_available(ctx, "S1")
+        self.assertFalse(avail["available"])
+        self.assertIn("exit=2", avail["reason"])
+
+    def test_detect_unavailable_missing_prefix(self):
+        """exit 0 但 stdout 不含帧前缀 → 不可用（两判据缺一不可）。"""
+        t, ctx = self._detect(ExecResult(0, "Usage: recovery capture [OPTIONS]\n", ""))
+        avail = fastboot.skyward_capture_available(ctx, "S1")
+        self.assertFalse(avail["available"])
+        self.assertIn("cap-", avail["reason"])
+
+    # ---- ③⑤ 分派：auto 可用→skyward、不可用→drm、drm_probe 强制、非法 ----
+
+    def test_auto_mode_available_uses_skyward(self):
+        t = FakeTransport(
+            mode="recovery",
+            run_results=[
+                ExecResult(0, "Save ... cap-000.rgba onwards\n", ""),  # detect（可用）
+                ExecResult(0, "", ""),                                  # mkdir -p
+                ExecResult(0, SKY_STDOUT, ""),                          # capture
+            ],
+            pull_bytes=SKY_FRAME_RAW,
+        )
+        ctx = make_ctx(transport=t)
+        result = fastboot.recovery_screenshot({}, ctx)
+        self.assertEqual(result["channel"], "skyward_capture")
+        self.assertFalse(result["verified"])
+
+    def test_auto_mode_unavailable_falls_back_to_drm(self):
+        t = FakeTransport(
+            mode="recovery",
+            run_results=[
+                DETECT_UNAVAILABLE,
+                ExecResult(0, "exists=1\nexec=1\nuname_m=aarch64\n", ""),
+                ExecResult(0, REAL_STDOUT, ""),
+            ],
+            pull_bytes=FRAME_RAW,
+        )
+        ctx = make_ctx(transport=t)
+        result = fastboot.recovery_screenshot({}, ctx)
+        self.assertEqual(result["channel"], "drm_probe")
+        self.assertEqual(result["fbId"], 59)
+
+    def test_drm_probe_mode_forced_no_detect(self):
+        """mode=drm_probe 强制探针通道：无检测调用（首个调用即 push 探针脚本）。"""
+        t = FakeTransport(
+            mode="recovery",
+            run_results=[
+                ExecResult(0, "exists=1\nexec=1\nuname_m=aarch64\n", ""),
+                ExecResult(0, REAL_STDOUT, ""),
+            ],
+            pull_bytes=FRAME_RAW,
+        )
+        ctx = make_ctx(transport=t, cfg=FakeConfig(**{"recovery.capture.mode": "drm_probe"}))
+        result = fastboot.recovery_screenshot({}, ctx)
+        self.assertEqual(result["channel"], "drm_probe")
+        self.assertEqual(t.calls[0][0], "push")  # 首个调用是探针脚本推送，非 capture --help
+
+    def test_invalid_capture_mode_rejected(self):
+        """mode 非法 → 配置错误（INVALID_ARG，不新增错误码）。"""
+        t = FakeTransport(mode="recovery")
+        ctx = make_ctx(transport=t, cfg=FakeConfig(**{"recovery.capture.mode": "nonsense"}))
+        with self.assertRaises(MCPError) as cm:
+            fastboot.recovery_screenshot({}, ctx)
+        self.assertEqual(cm.exception.code, ErrorCode.INVALID_ARG)
+
+    # ---- ④ mode=skyward_capture 不可用→TOOL_MISSING ----
+
+    def test_skyward_mode_unavailable_tool_missing(self):
+        t = FakeTransport(mode="recovery", run_results=[DETECT_UNAVAILABLE])
+        ctx = make_ctx(transport=t, cfg=FakeConfig(**{"recovery.capture.mode": "skyward_capture"}))
+        with self.assertRaises(MCPError) as cm:
+            fastboot.recovery_screenshot({}, ctx)
+        self.assertEqual(cm.exception.code, ErrorCode.TOOL_MISSING)
+        self.assertIn("/system/bin/recovery", cm.exception.evidence["binary"])
+
+    # ---- ⑦ 端到端 + 错误路径 ----
+
+    def _full_transport(self, *, run_results=None, pull_bytes=SKY_FRAME_RAW, pull_results=None):
+        return FakeTransport(
+            mode="recovery",
+            run_results=run_results or [ExecResult(0, "", ""), ExecResult(0, SKY_STDOUT, ""),
+                                        ExecResult(0, "", "")],
+            pull_bytes=pull_bytes,
+            pull_results=pull_results,
+        )
+
+    def test_skyward_screenshot_end_to_end(self):
+        """完整通道：mkdir → capture → 解析 stdout → pull → raw→PNG(pitch=w*4) → 清理目录。"""
+        t = self._full_transport()
+        ctx = make_ctx(transport=t)
+        result = fastboot._skyward_screenshot(ctx, "S1", None, None)
+        self.assertEqual(result["channel"], "skyward_capture")
+        self.assertFalse(result["verified"])
+        self.assertEqual((result["width"], result["height"]), (SKY_W, SKY_H))
+        self.assertEqual(result["pitch"], SKY_W * 4)
+        self.assertEqual(result["bpp"], 32)
+        self.assertEqual(result["pixelFormat"], "RGBX8888")
+        self.assertEqual(result["frameLayout"], "rgbx")
+        self.assertIsNone(result["fbId"])
+        self.assertIsNone(result["frame"])
+        self.assertEqual(result["remoteTmp"], "/tmp/.adm_sky_cap_0a1b2c3d/cap-000.rgba")
+        self.assertTrue(result["remoteCleanupOk"])
+        self.assertIn("cap-000.rgba", result["captureStdout"])
+        self.assertTrue(os.path.exists(result["localPath"]))
+        self.assertEqual(result["bytes"], os.path.getsize(result["localPath"]))
+        self.assertGreater(result["bytes"], 0)
+        with open(result["localPath"], "rb") as handle:
+            png = handle.read()
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(struct.unpack(">II", png[16:24]), (SKY_W, SKY_H))
+        self.assertTrue(any(c[0] == "pull" for c in t.calls))
+        # 清理用 `rm -r <out_dir>`（argv 数组，绝不拼 shell 串）
+        self.assertTrue(any(c[0] == "run_adb" and c[1][2:5] == ["shell", "rm", "-r"] for c in t.calls))
+
+    def test_skyward_screenshot_max_width(self):
+        t = self._full_transport()
+        ctx = make_ctx(transport=t)
+        result = fastboot._skyward_screenshot(ctx, "S1", None, 540)
+        self.assertEqual((result["width"], result["height"]), (540, 1200))
+
+    def test_capture_nonzero_exit_business_failure(self):
+        t = self._full_transport(run_results=[ExecResult(0, "", ""),
+                                              ExecResult(1, "", "error: DRM open failed")])
+        ctx = make_ctx(transport=t)
+        with self.assertRaises(MCPError) as cm:
+            fastboot._skyward_screenshot(ctx, "S1", None, None)
+        self.assertEqual(cm.exception.code, ErrorCode.BUSINESS_FAILURE)
+        self.assertIn("DRM open failed", cm.exception.evidence["stderr"])
+
+    def test_capture_stdout_unparseable_unsupported(self):
+        t = self._full_transport(run_results=[ExecResult(0, "", ""),
+                                              ExecResult(0, "no size reported\n", "")])
+        ctx = make_ctx(transport=t)
+        with self.assertRaises(MCPError) as cm:
+            fastboot._skyward_screenshot(ctx, "S1", None, None)
+        self.assertEqual(cm.exception.code, ErrorCode.UNSUPPORTED)
+
+    def test_mkdir_failure_device_gone(self):
+        t = self._full_transport(run_results=[ExecResult(1, "", "No such file or directory")])
+        ctx = make_ctx(transport=t)
+        with self.assertRaises(MCPError) as cm:
+            fastboot._skyward_screenshot(ctx, "S1", None, None)
+        self.assertEqual(cm.exception.code, ErrorCode.DEVICE_GONE)
+
+    def test_pull_failure_device_gone(self):
+        t = self._full_transport(pull_results=[ExecResult(1, "", "cannot stat remote path")])
+        ctx = make_ctx(transport=t)
+        with self.assertRaises(MCPError) as cm:
+            fastboot._skyward_screenshot(ctx, "S1", None, None)
+        self.assertEqual(cm.exception.code, ErrorCode.DEVICE_GONE)
+
+    def test_cleanup_failure_only_records(self):
+        """清理失败仅记录 remoteCleanupOk=false，不把成功结果改成错误。"""
+        t = self._full_transport(run_results=[ExecResult(0, "", ""), ExecResult(0, SKY_STDOUT, ""),
+                                              ExecResult(1, "", "rm: cannot remove")])
+        ctx = make_ctx(transport=t)
+        result = fastboot._skyward_screenshot(ctx, "S1", None, None)
+        self.assertFalse(result["remoteCleanupOk"])
+        self.assertTrue(os.path.exists(result["localPath"]))
+        self.assertGreater(result["bytes"], 0)
+
+    def test_given_pull_local_written(self):
+        """显式 pullLocal 直接写入该路径（不新建临时文件）。"""
+        t = self._full_transport()
+        ctx = make_ctx(transport=t)
+        fd, target = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        try:
+            result = fastboot._skyward_screenshot(ctx, "S1", target, None)
+            self.assertEqual(result["localPath"], target)
+            self.assertTrue(os.path.exists(target))
+        finally:
+            if os.path.exists(target):
+                os.unlink(target)
 
 
 if __name__ == "__main__":
