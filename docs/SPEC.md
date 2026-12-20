@@ -350,11 +350,16 @@
   `recovery` 二进制**内置** `capture` 子命令（`recovery capture [--count N] [--interval MS]
   [--card PATH] <OUT>`；`<OUT>` 是输出**目录**，默认 `--card /dev/dri/card0`=DRM/KMS）；
   输出 **raw RGBA** `cap-000.rgba` 起递增，**无 PNG/JPEG 封装、无文件头、无行 padding**
-  （1080×2400×4=10,368,000 B/帧）。检测 = 运行 `<binary> <subcommand> --help`：`exit_code==0`
+  （1080×2400×4=10,368,000 B/帧）。**argv[0] 加固**：Skyward 某些构建的 `main.rs` 按 argv[0]
+  分派——进程名文件名 == `recovery` 时无论什么参数都直接进服务分支（跑 UI、设面板模式→atomic
+  commit），会**弄黑 recovery 界面且 clap 不执行**；故检测/执行一律改走 `/tmp` 软链
+  （`recovery.capture.link_name`，默认 `/tmp/.adm_skyward`，`ln -sf` 幂等重建），使进程名基名 ≠
+  `recovery`（真机验证：软链 `.adm_skyward capture --count 1 <dir>` 正常 exit 0）。
+  检测 = **先 `ln -sf` 确保软链**、再运行 `<link_name> <subcommand> --help`：`exit_code==0`
   且 stdout 含帧前缀（`cap-`）即可用（子命令不存在时退出码非 0，真机为 2）。尺寸**从 capture
   自报的 stdout 解析**（形如 `<OUT>/cap-000.rgba 1080x2400 in 48 ms`），**绝不硬编码**；解析不到
   → `UNSUPPORTED`。帧落设备侧 `/tmp`（recovery 态 `/sdcard` 未挂载、不可写）。`auto` 时探测可用
-  则走此通道，否则回退 ②。
+  则走此通道，否则回退 ②。清理只删输出目录，**不删软链**（留 `/tmp` 供复用，`ln -sf` 幂等保证一致）。
   ② **DRM 探针**（`recovery.capture.mode=drm_probe` 或 `auto` 时 skyward 不可用；**已验证路径**：
   `GETCRTC`/`GETPLANE` 枚举 plane→crtc→活动 `fb_id` → **legacy `GETFB`(0xAD)** → `PRIME_HANDLE_TO_FD` →
   `mmap` dma-buf fd 读回；`GETFB2`(0xCE) 在 msm/DPU 返回 `EINVAL`，**不可作主路径**；`fb_id` 不稳定

@@ -10,6 +10,9 @@
 - recovery_screenshot：按设备 mode 分派（system→`screencap`；recovery→按 `recovery.capture.mode`
   配置选通道：`skyward_capture`（设备侧 recovery 二进制内置帧缓冲截图子命令，raw RGBA→PNG，
   帧落设备侧 `/tmp` 后 pull）/ `drm_probe`（drmscreen64 探针）；`auto` 先探测再择优、不可用回退探针）；
+  `skyward_capture` 通道做 **argv[0] 加固**：检测/执行一律改走 `/tmp` 软链（`recovery.capture.link_name`，
+  `ln -sf` 幂等），使进程名基名 ≠ `recovery`（Skyward 某些构建的 main.rs 按 argv[0] 分派，
+  进程名 == `recovery` 会直接进服务分支、把 recovery 界面弄黑且 clap 不执行）；
   L0 只读；标 **unverified**（§12 泛化）。
 """
 
@@ -611,18 +614,47 @@ def _skyward_capture_config(ctx: Any) -> Dict[str, str]:
         "subcommand": str(ctx.config.get_policy("recovery.capture.subcommand")),
         "frame_prefix": str(ctx.config.get_policy("recovery.capture.frame_prefix")),
         "remote_dir": str(ctx.config.get_policy("recovery.capture.remote_dir")).rstrip("/"),
+        "link_name": str(ctx.config.get_policy("recovery.capture.link_name")),
     }
+
+
+def _skyward_ensure_link(ctx: Any, serial: str, binary: str, link_name: str) -> bool:
+    """确保设备侧软链 `link_name` 指向 `binary`（`ln -sf`，argv 数组，绝不拼 shell 串）。
+
+    **argv[0] 加固**：Skyward 某些构建的 `main.rs` 按 argv[0] 分派——只要进程名文件名等于
+    `recovery`，无论什么参数都直接进服务分支（跑 UI、设面板模式→atomic commit），会把用户
+    recovery 界面弄黑且 clap 不执行。故检测/执行一律改走 `/tmp` 软链调用，使进程名基名
+    （=`link_name` 基名）≠ `recovery`（真机验证：软链 `.adm_skyward capture` 正常 exit 0）。
+    `ln -sf` 幂等：无则创建、有则覆盖，始终指向 `binary`，可反复调用保持一致。
+
+    返回 `True` 表示软链就绪；`False` 表示设备侧 `ln -sf` 失败（调用方决定处置）。
+    """
+    if os.path.basename(link_name) == "recovery":
+        raise MCPError(
+            ErrorCode.INVALID_ARG,
+            f"recovery.capture.link_name 基名不得为 'recovery': {link_name!r}",
+            hint="软链基名 == recovery 会重新触发 argv[0] 服务分支（弄黑界面）；改为如 /tmp/.adm_skyward",
+            evidence={"tool": "recovery_screenshot", "linkName": link_name, "binary": binary},
+            level="L0",
+            actionable="blocker",
+        )
+    res = ctx.transport.run_adb(
+        ["-s", serial, "shell", "ln", "-sf", binary, link_name], timeout_ms=None
+    )
+    return res.exit_code == 0
 
 
 def skyward_capture_available(ctx: Any, serial: str) -> Dict[str, Any]:
     """检测设备侧 recovery 二进制是否内置帧缓冲截图子命令 → `{available, reason}`。
 
-    检测法（真机已验证）：运行 `<binary> <subcommand> --help`；`exit_code == 0` 且
-    stdout 含帧前缀（如 `cap-`）→ 可用。子命令不存在时该调用退出码非 0（真机为 2）。
-    纯行为探测，不硬编码任何设备型号/名称。
+    检测法（真机已验证）：**先确保 `/tmp` 软链**（`ln -sf`，argv[0] 加固，基名 ≠ `recovery`），
+    再运行 `<link_name> <subcommand> --help`；`exit_code == 0` 且 stdout 含帧前缀（如 `cap-`）
+    → 可用。子命令不存在时该调用退出码非 0（真机为 2）。纯行为探测，不硬编码任何设备型号/名称。
     """
     cfg = _skyward_capture_config(ctx)
-    res = run_shell(ctx, serial, cfg["binary"], cfg["subcommand"], "--help", timeout_ms=None)
+    if not _skyward_ensure_link(ctx, serial, cfg["binary"], cfg["link_name"]):
+        return {"available": False, "reason": f"软链创建失败（{cfg['link_name']}）"}
+    res = run_shell(ctx, serial, cfg["link_name"], cfg["subcommand"], "--help", timeout_ms=None)
     ok = res.exit_code == 0 and cfg["frame_prefix"] in (res.stdout or "")
     reason = "" if ok else f"exit={res.exit_code}，stdout 不含 {cfg['frame_prefix']!r}"
     return {"available": bool(ok), "reason": reason}
@@ -651,6 +683,10 @@ def _skyward_frame_parse(stdout: str, frame_prefix: str) -> Optional[Dict[str, A
 def _skyward_cleanup(ctx: Any, serial: str, remote_dir: str) -> bool:
     """尽力删除设备侧输出目录（`rm -r`，argv 数组，绝不拼 shell 串）。
 
+    **不删软链**（`recovery.capture.link_name`）：软链留 `/tmp` 供检测/执行复用——每次调用前
+    `_skyward_ensure_link` 都 `ln -sf` 幂等重建，指向一致，无需删（且删了会多一次往返并破坏
+    argv[0] 加固的复用假设）。只清输出目录（唯一性目录名，避免与旧帧冲突/覆盖）。
+
     失败只记录为 False，不影响已拉回的本地结果。
     """
     try:
@@ -676,6 +712,18 @@ def _skyward_screenshot(ctx: Any, serial: str, pull_local: Optional[str],
     from .probe import raw_to_png
 
     cfg = _skyward_capture_config(ctx)
+    # argv[0] 加固：先确保 /tmp 软链（基名 ≠ recovery），再经软链调 capture（否则某些构建按
+    # argv[0]==recovery 分派直接进服务分支、弄黑界面且 clap 不执行）。
+    if not _skyward_ensure_link(ctx, serial, cfg["binary"], cfg["link_name"]):
+        raise MCPError(
+            ErrorCode.DEVICE_GONE,
+            f"创建设备侧软链失败: {cfg['link_name']} -> {cfg['binary']}",
+            hint="检查 /tmp 是否可写；软链为 argv[0] 加固必需",
+            evidence={"tool": "recovery_screenshot", "linkName": cfg["link_name"],
+                      "binary": cfg["binary"]},
+            level="L0",
+            actionable="retryable",
+        )
     # 每次唯一输出目录，避免与旧帧冲突/覆盖。
     out_dir = cfg["remote_dir"] + "_" + uuid.uuid4().hex[:8]
     mk = run_shell(ctx, serial, "mkdir", "-p", out_dir, timeout_ms=None)
@@ -688,7 +736,7 @@ def _skyward_screenshot(ctx: Any, serial: str, pull_local: Optional[str],
             level="L0",
             actionable="retryable",
         )
-    argv = [cfg["binary"], cfg["subcommand"], "--count", "1", out_dir]
+    argv = [cfg["link_name"], cfg["subcommand"], "--count", "1", out_dir]
     res = run_shell(ctx, serial, *argv, timeout_ms=None)
     if res.exit_code != 0:
         raise MCPError(

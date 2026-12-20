@@ -225,7 +225,8 @@ Machine:  AArch64
 | 后端 | **DRM/KMS**（`/dev/dri/card0`、`renderD128`）；**fbdev 不存在**（无 `/dev/fb0`、无 `/sys/class/graphics/*`） |
 | 输出格式 | **raw RGBA**，文件名 `cap-000.rgba` 起递增；**无 PNG/JPEG 封装、无文件头、无行 padding** |
 | 尺寸 | **1080×2400**，10368000 B/帧（=1080×2400×4，精确吻合） |
-| 检测 | 运行 `<binary> <subcommand> --help`：`exit_code==0` 且 stdout 含帧前缀（`cap-`）→ 可用；子命令不存在时退出码非 0（真机为 2）。**纯行为探测，不硬编码设备型号/名称** |
+| 检测 | **先 `ln -sf` 确保 `/tmp` 软链**、再运行 `<link_name> <subcommand> --help`：`exit_code==0` 且 stdout 含帧前缀（`cap-`）→ 可用；子命令不存在时退出码非 0（真机为 2）。**纯行为探测，不硬编码设备型号/名称** |
+| 调用方式（argv[0] 加固） | Skyward 某些构建的 `main.rs` 按 argv[0] 分派：进程名文件名 == `recovery` 时无论什么参数都直接进服务分支（跑 UI、设面板模式→atomic commit），会**弄黑 recovery 界面且 clap 不执行**。故检测/执行一律经 `/tmp` 软链调（`recovery.capture.link_name`，默认 `/tmp/.adm_skyward`，基名必须 ≠ `recovery`），`ln -sf` 幂等重建 |
 | 落盘目录 | recovery 态 `/sdcard` 未挂载、不可写；**必须 `/tmp`**（tmpfs） |
 | stdout | `/tmp/sky_cap_test/cap-000.rgba 1080x2400 in 48 ms`（自报落盘文件名与尺寸） |
 | 像素序 | 内存序 R,G,B,A（A=FF），与 `probe.frame_layout=rgbx` 一致（丢弃第 4 字节=alpha 得正确 RGB） |
@@ -234,6 +235,12 @@ Machine:  AArch64
 
 - 通道由 `recovery.capture.mode` 配置驱动（`auto|skyward_capture|drm_probe`）；`auto` 探测可用则走
   skyward、不可用回退 DRM 探针（`drm_probe`，保留 §1–§7 的自研探针作**回退**）。
+- **argv[0] 加固**：检测/执行一律经 `recovery.capture.link_name`（`/tmp/.adm_skyward`）软链调
+  `binary`（`ln -sf` 幂等重建，无则创建/有则覆盖；清理只删输出目录、**不删软链**），使进程名基名
+  ≠ `recovery`（规避按 argv[0] 分派的服务分支、弄黑界面）。`_skyward_ensure_link(ctx, serial,
+  binary, link_name)` 共用（检测/执行同一入口）；软链基名 == `recovery` → `INVALID_ARG`（配置错，
+  不静默分派）。真机验证：直接调 `/system/bin/recovery` 与软链 `.adm_skyward capture --count 1
+  /tmp/v_link` 均正常（exit 0、同字节数），软链在**所有**构建下都安全。
 - 每次用**唯一输出目录**（`remote_dir + "_" + uuid4 前 8 位`），避免与旧帧冲突/覆盖；帧尺寸
   **从 capture 自报的 stdout 解析**（`<OUT>/cap-000.rgba 1080x2400 in <ms> ms`），**绝不硬编码**；
   解析不到 → `UNSUPPORTED`（不编造尺寸）。

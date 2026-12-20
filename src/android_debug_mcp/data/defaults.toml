@@ -107,6 +107,12 @@ frame_prefix = "cap-"
 # 帧输出目录前缀：实际目录 = `remote_dir + "_" + uuid4 前 8 位`（每次唯一，避免与旧帧冲突/覆盖）。
 # recovery 态 `/sdcard` 未挂载、不可写，必须落 `/tmp`（tmpfs，恒可用）。
 remote_dir = "/tmp/.adm_sky_cap"
+# 设备侧软链路径：检测/执行一律经此软链调 `binary`（`ln -sf` 幂等重建，无则创建/有则覆盖）。
+# **argv[0] 加固**：Skyward 某些构建的 main.rs 按 argv[0] 分派——进程名文件名 == `recovery`
+# 时无论什么参数都直接进服务分支（跑 UI、设面板模式→atomic commit），会弄黑 recovery 界面且
+# clap 不执行。故软链**基名必须 ≠ `recovery`**（此处 `.adm_skyward`），使进程名永不为 recovery；
+# 真机验证：`/tmp/.adm_skyward capture --count 1 <dir>` 正常 exit 0。
+link_name = "/tmp/.adm_skyward"
 
 # ---- §4.7 recovery 域触摸注入（§2.8 recovery_input）----
 [recovery.input]
