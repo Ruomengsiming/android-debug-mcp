@@ -1,6 +1,6 @@
 [project]
 name = "android-debug-mcp"
-version = "0.2.2"
+version = "0.2.3"
 description = "通用安卓调试 MCP 服务器（四域全覆盖：system/fastboot/recovery/9008-EDL；L0–L4 分级审批；零第三方运行时依赖）"
 requires-python = ">=3.11"
 # 决策 1：零第三方运行时依赖

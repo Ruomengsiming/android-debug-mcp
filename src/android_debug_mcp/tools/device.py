@@ -12,10 +12,12 @@ from ..errors import ErrorCode, MCPError
 from ..registry import Tool, ToolRegistry
 from ._common import (
     ANNOT_READ,
+    ANNOT_WRITE,
     SERIAL_ARG,
     arg_bool,
     arg_str,
     command_output,
+    policy_engine,
     read_only_snapshot,
     run_shell,
     host_tool,
@@ -25,6 +27,7 @@ from ._common import (
 _BLOCK_DEVICE_PREFIXES = ("mmcblk", "sda", "sdb", "sdc", "sdd", "nvme", "vda", "loop", "zram")
 _SLOT_VALUES = ("_a", "_b")
 _FASTBOOT_PARTITIONS = ("boot", "recovery", "system", "vendor", "dtbo", "userdata", "cache", "persist")
+_DEVICE_REBOOT_TARGETS = ("recovery", "system", "bootloader")
 
 
 def register(registry: ToolRegistry) -> None:
@@ -123,6 +126,28 @@ def register(registry: ToolRegistry) -> None:
             annotations=dict(ANNOT_READ),
             risk_level="L0",
             handler=device_serial_check,
+        )
+    )
+    registry.register(
+        Tool(
+            name="device_reboot",
+            description="显式目标 reboot（adb reboot <target>）：从 system 或 recovery 出发，"
+                        "target=recovery / system / bootloader（fastboot）。"
+                        "禁止裸 reboot（R2）；L2 确认令牌，默认 dry-run。",
+            input_schema={
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "target": {"type": "string", "enum": list(_DEVICE_REBOOT_TARGETS),
+                               "description": "recovery / system / bootloader（fastboot）"},
+                    "confirmToken": {"type": "string", "description": "L2 确认令牌"},
+                    "serial": SERIAL_ARG,
+                },
+                "additionalProperties": False,
+            },
+            annotations=dict(ANNOT_WRITE),
+            risk_level="L2",
+            handler=device_reboot,
         )
     )
 
@@ -280,6 +305,55 @@ def device_serial_check(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         )
     match = True if not expected else serial == expected
     return {"serial": serial, "expected": expected, "match": match}
+
+
+def device_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
+    """显式目标 reboot（`adb reboot <target>`），源为任一 adb 可连接态（system / recovery）。
+
+    target 白名单 recovery / system / bootloader（fastboot）。裸 reboot 由闸二 R2 拒；
+    显式 target → L1 确认令牌，默认 dry-run（返回 confirmToken，绝不先斩后奏）。
+    """
+    target = arg_str(params, "target", required=True, choices=list(_DEVICE_REBOOT_TARGETS))
+    confirm_token = arg_str(params, "confirmToken")
+    policy = policy_engine(ctx)
+    # R2：裸/非法 target 拒（target 已 choices 限定；此处与 fastboot_reboot 共用 R2 语义）。
+    if policy is not None:
+        policy.check_reboot_target(target)
+    # 设备写操作（整机重启出 system）→ L2 确认令牌门：默认 dry-run 返回 confirmToken，绝不先斩后奏。
+    level = "L2"
+
+    # 目标经 adb 可连接状态解析（system 态；recovery 态 adb 也可见，可 reboot 出域）。
+    base = read_only_snapshot(ctx, arg_str(params, "serial"))
+    serial = base["serial"]
+    plan = {"tool": "device_reboot", "target": target, "state": {"serial": serial, "mode": base.get("mode")}}
+    if policy is not None:
+        decision = policy.enforce(
+            level,
+            tool="device_reboot",
+            plan=plan,
+            dry_run=confirm_token is None,
+            confirm_token=confirm_token,
+            snapshot=base,
+            backup_done=True,
+        )
+        if decision.get("action") == "plan":
+            return decision["payload"]
+
+    argv = ["-s", serial, "reboot"]
+    if target != "system":
+        argv.append(target)
+    res = ctx.transport.run_adb(argv, timeout_ms=15000)
+    if res.exit_code != 0:
+        raise MCPError(
+            ErrorCode.BUSINESS_FAILURE,
+            f"adb reboot {target} 失败: {(res.stdout or '').strip() or (res.stderr or '').strip()}",
+            hint="检查 adb 可见性与目标；reboot 后设备会断开重连",
+            evidence={"exitCode": res.exit_code, "stdout": (res.stdout or "")[:256], "stderr": (res.stderr or "")[:256]},
+            level=level,
+            actionable="retryable",
+        )
+    wait_for = {"recovery": "recovery", "system": "system", "bootloader": "fastboot"}[target]
+    return {"target": target, "waitFor": wait_for}
 
 
 # ---- 解析器 ----
