@@ -10,7 +10,7 @@
 | 项 | 值 |
 |---|---|
 | 包名 | `android-debug-mcp`（`src/` 布局，可 `pip install -e .`） |
-| 版本 | 0.2.0 |
+| 版本 | 0.2.1 |
 | 运行时 | Python ≥ 3.11，**零第三方运行时依赖** |
 | 入口点 | `android-debug-mcp = android_debug_mcp.server:main` |
 | 形态 | MCP **stdio**（`initialize / tools/list / tools/call`） |
@@ -19,6 +19,19 @@
 | 工具数 | **53**（L0=31/L1=5/L2=13/L3=1/L4=3） |
 | 错误码 | **27** 个（含 `MULTIPLE_DEVICES`，`actionable=blocker`） |
 
+### 1.1 版本变更（v0.2.1）
+
+v0.2.1 为补丁版，修两处真机实测发现的缺陷：
+
+1. **fastboot 域写工具永远不可用**：`fastboot_reboot`/`fastboot_flash`/`fastboot_set_active` 原用
+   `read_only_snapshot`（`adb devices -l`）解析目标，而 fastboot 态下 adb 不枚举该设备
+   → 永远报「不在可连接状态（device/recovery）」。现新增 `fastboot_snapshot`，改以 `fastboot devices`
+   解析（§2.8、§5.2 交叉验证），三条通道恢复。回归测试见 `tests/unit/test_fastboot_snapshot.py`。
+2. **`device_status` 响应膨胀**：`refresh=true` 原内联全量挂载表/分区/接口/路由（真机几十 KB）。
+   新增 `detail` 参数（默认 `false`）：默认精简、`refresh=true` 去枚举明细、`detail=true` 才给完整
+   `StateSnapshot`；明细各有专门工具（`device_mounts`/`device_partitions`/`net_interfaces`/`net_routes`）。
+   合成 100 挂载点实测 12,081B → 2,039B（-83%）。默认无 `refresh` 的轻量快照亦去 null 占位噪声。
+
 ---
 
 ## 2. 交付物清单
@@ -26,7 +39,7 @@
 | 类别 | 路径 | 说明 |
 |---|---|---|
 | 源码 | `src/android_debug_mcp/` | `errors/config/exec/transport/registry/server/state/policy` + `edl_transport.py`、`edl_protocol.py`、`tools/`（53 工具，11 族） |
-| 单元测试 | `tests/unit/` | 315 个，全绿（见 §4.1） |
+| 单元测试 | `tests/unit/` | 330 个，全绿（见 §4.1） |
 | 集成测试 | `tests/integration/test_integration_device.py` | 真机 live 断言（见 §4.2） |
 | 规格 | `docs/SPEC.md` | §2 工具清单 / §3 错误码 / §4 策略 / §5 状态矩阵 / §8 三道闸 / §16 文案 |
 | 配置说明 | `docs/CONFIG.md` | 所有可调项 |
@@ -84,7 +97,7 @@
 `& $env:MIMO_PYTHON -m unittest discover -s tests/unit`（`-s tests/unit`，不加 `-t .`）：
 
 ```
-Ran 315 tests in 51.017s
+Ran 330 tests in 21.822s
 OK
 ```
 
@@ -214,7 +227,7 @@ recovery）执行 `recovery capture --count 1 /tmp/sky_cap_test` → 退出码 0
 raw 非 PNG/JPEG、首字节 `F3F3F3FF`（R,G,B,A 且 A=FF，与 `rgbx` 布局一致）。
 
 **单测**：`TestSkywardCapture`（stdout 解析、检测、argv[0] 加固软链、位置参数 argv 形态、分派、错误路径、
-端到端）共 27 项；**单测 315 全绿**。
+端到端）共 27 项；**单测 330 全绿**。
 
 ---
 

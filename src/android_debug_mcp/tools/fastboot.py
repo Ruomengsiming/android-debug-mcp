@@ -39,6 +39,7 @@ from ._common import (
     arg_bool,
     arg_int,
     arg_str,
+    fastboot_snapshot,
     full_snapshot,
     host_tool,
     policy_engine,
@@ -245,7 +246,8 @@ def fastboot_flash(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     if partition == "boot":
         _validate_boot_image(image)
 
-    base = read_only_snapshot(ctx, arg_str(params, "serial"))
+    # fastboot 态 adb 不可见（§5.2 交叉验证）→ 必须经 fastboot devices 解析目标，不可走 adb 快照。
+    base = fastboot_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
     plan = {
         "tool": "fastboot_flash", "partition": partition, "image": image, "slot": slot,
@@ -293,7 +295,8 @@ def fastboot_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     # 闸二：裸 reboot 拒（R2）；显式 target 返回审批级（recovery/system/bootloader=L1，edl=L3）。
     level = policy.check_reboot_target(target) if policy is not None else ("L3" if target == "edl" else "L1")
 
-    base = read_only_snapshot(ctx, arg_str(params, "serial"))
+    # fastboot 态 adb 不可见 → 经 fastboot devices 解析目标（否则永远「不在可连接状态」）。
+    base = fastboot_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
     plan = {"tool": "fastboot_reboot", "target": target, "state": {"serial": serial, "mode": base.get("mode")}}
     if policy is not None:
@@ -336,7 +339,8 @@ def fastboot_set_active(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     # 闸二：改活动槽默认禁止（R2）；显式 allow_set_active=true 后放行。
     if policy is not None:
         policy.check_set_active()
-    base = read_only_snapshot(ctx, arg_str(params, "serial"))
+    # fastboot 态 adb 不可见 → 经 fastboot devices 解析目标（否则永远「不在可连接状态」）。
+    base = fastboot_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
     plan = {"tool": "fastboot_set_active", "slot": slot, "state": {"serial": serial, "mode": base.get("mode")}}
     if policy is not None:

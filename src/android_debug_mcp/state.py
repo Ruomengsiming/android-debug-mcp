@@ -113,6 +113,18 @@ def _to_int(value: Any) -> int:
         return 0
 
 
+# 枚举明细键：快照内联时会显著增大响应（挂载表可达数十条、分区/接口/路由各十余条），
+# 而它们各有专门工具（device_mounts / device_partitions / net_interfaces / net_routes）。
+# 内部判据只吃探针本身（_determine_* 直接读 probe，不读输出快照的这几项），
+# 故输出默认裁剪；detail=true 才内联（§5.1 完整 StateSnapshot）。
+_DETAIL_KEYS = ("mounts", "partitions", "ifaces", "routes")
+
+
+def without_detail(snap: Dict[str, Any]) -> Dict[str, Any]:
+    """去枚举明细的精简视图（不影响判据字段；写闸只读 mode/rootLevel/data.mounted）。"""
+    return {k: v for k, v in snap.items() if k not in _DETAIL_KEYS}
+
+
 def load_probe_script(path: Any = None) -> str:
     if path is not None:
         target = Path(str(path))
@@ -146,17 +158,29 @@ class StateManager:
     # ============================================================
     # 快照获取
     # ============================================================
-    def snapshot(self, serial: Optional[str] = None, refresh: bool = False, *, for_write: bool = False) -> Dict[str, Any]:
+    def snapshot(
+        self,
+        serial: Optional[str] = None,
+        refresh: bool = False,
+        *,
+        for_write: bool = False,
+        detail: bool = False,
+    ) -> Dict[str, Any]:
         """取状态快照（§5.1）。未过期且 refresh=false 时复用缓存。
 
         缓存按目标序列号区分：换 serial 即视为不同快照（不串台）。
+        `detail=false`（默认）→ 精简视图，不含枚举明细（mounts/partitions/ifaces/routes），
+        那几项各有专门工具；`detail=true` → 完整 StateSnapshot。
         """
         now = int(self._now() * 1000)
         stale = int(self.policy("state.probe.refresh_stale_ms"))
         if not refresh and self._cache is not None and self._cache.get("serial") == serial:
             age = now - int(self._cache.get("probedAt", 0))
             if age >= 0 and age < stale:
-                return self._cache
+                snap = self._cache if detail else without_detail(self._cache)
+                if for_write:
+                    self.require_known(snap, for_write=True)
+                return snap
         base = self._transport.device_status(serial)  # 传输层有界重连在此（§6），不重复实现
         probe = self._run_probe(base)
         snap = self._compose(base, probe)
@@ -165,7 +189,7 @@ class StateManager:
         self._cache = snap
         if for_write:
             self.require_known(snap, for_write=True)
-        return snap
+        return snap if detail else without_detail(snap)
 
     def drop_cache(self) -> None:
         self._cache = None

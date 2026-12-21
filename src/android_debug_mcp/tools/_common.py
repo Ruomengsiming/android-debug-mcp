@@ -44,6 +44,78 @@ def read_only_snapshot(ctx: Any, serial: Optional[str] = None) -> Dict[str, Any]
     return ctx.transport.device_status(serial)
 
 
+def fastboot_snapshot(ctx: Any, serial: Optional[str] = None) -> Dict[str, Any]:
+    """fastboot 域状态快照（§5.2 交叉验证）：以 `fastboot devices` 枚举为准。
+
+    adb `devices -l` 在 fastboot 态**不枚举**该设备（fastboot 是独立 USB 协议），
+    因此 fastboot 工具族绝不能走 read_only_snapshot（否则永远「不在可连接状态」）。
+    返回 {serial, mode: "fastboot", modeEvidence.fastbootSerial}；与 transport 轻量快照同构，
+    便于策略闸（L1/L3 要求 snapshot 非空）直接消费。
+    `serial` 透传目标序列号（缺省按 resolve 规则：显式 > device.expected_serial > 唯一一台；
+    多台未指定 → MULTIPLE_DEVICES；无 fastboot 设备/指定不在场 → DEVICE_GONE）。
+    """
+    fb = host_tool(ctx, "fastboot_path")
+    res = ctx.exec.run_host([fb, "devices"], timeout_ms=15000)
+    listed: List[Dict[str, str]] = []
+    for line in (res.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            listed.append({"serial": parts[0], "state": parts[1]})
+    target = str(serial).strip() if serial else str(ctx.config.get_policy("device.expected_serial") or "").strip()
+    if target:
+        chosen = next((d for d in listed if d["serial"] == target), None)
+        if chosen is None:
+            raise MCPError(
+                ErrorCode.DEVICE_GONE,
+                f"指定的序列号 {target} 不在 fastboot 设备列表",
+                hint="先 fastboot_devices 查看；确认设备已进 fastboot/bootloader 态",
+                evidence={"serial": target, "seen": [d["serial"] for d in listed]},
+                level="L0",
+                actionable="retryable",
+            )
+    else:
+        if len(listed) == 1:
+            chosen = listed[0]
+        elif not listed:
+            raise MCPError(
+                ErrorCode.DEVICE_GONE,
+                "fastboot 设备不可达（fastboot devices 无设备）",
+                hint="确认设备已进 fastboot 态且 USB 正常；先 fastboot_devices 查看",
+                evidence={"seen": []},
+                level="L0",
+                actionable="retryable",
+            )
+        else:
+            raise MCPError(
+                ErrorCode.MULTIPLE_DEVICES,
+                f"检测到 {len(listed)} 台 fastboot 设备，无法确定目标（未指定 serial，device.expected_serial 也为空）",
+                hint="先 fastboot_devices 查看，再指定 serial 参数，或设置 device.expected_serial",
+                evidence={"serials": [d["serial"] for d in listed]},
+                level="L0",
+                actionable="blocker",
+            )
+    return {
+        "mode": "fastboot",
+        "serial": chosen["serial"],
+        "modeEvidence": {
+            "adbTransport": None,
+            "idUid": None,
+            "debuggable": None,
+            "recoveryBin": None,
+            "fastbootSerial": chosen["serial"],
+            "edlUsb": None,
+        },
+        "slot": "unknown",
+        "slotTrusted": False,
+        "rootLevel": "unknown",
+        "data": {"mounted": None, "writable": None, "decrypted": None, "localTmpReady": None},
+        "network": {"ifaces": [], "defaultRoutes": [], "wifiIface": None, "cellIface": None},
+        "props": {},
+        "probedAt": int(time.time() * 1000),
+        "staleAfterMs": int(ctx.config.get_policy("state.probe.refresh_stale_ms")),
+    }
+
+
 def full_snapshot(
     ctx: Any, *, refresh: bool = False, for_write: bool = False, serial: Optional[str] = None
 ) -> Dict[str, Any]:

@@ -185,8 +185,13 @@
 #### `device_status`
 - **用途**：返回设备状态快照（§5.1），供所有工具与客户端使用；写操作闸一以此为准。
 - **参数**：`refresh`（boolean，默认 `false`；`true`=强制重跑越过缓存）、
+  `detail`（boolean，默认 `false`；`true`=返回完整 `StateSnapshot`，含 `mounts`/`partitions`/`ifaces`/`routes` 枚举明细；
+  `false`=精简视图——这些明细各有专门工具 `device_mounts`/`device_partitions`/`net_interfaces`/`net_routes`，
+  不在快照内联以免响应膨胀）、
   `serial`（string，`?`，目标设备序列号；缺省按 §3 中心化 `resolve_serial` 解析——多台未指定 → `MULTIPLE_DEVICES`）。
-- **返回**：`StateSnapshot`（§5.1 结构）。
+- **返回**：`detail=false` 时默认（无 `refresh`）为**精简状态**（`mode`/`serial`/`slot`/`modeEvidence.adbTransport`/`probedAt`/`staleAfterMs`，
+  不携带未探针的 null 占位）；`refresh=true` 且 `detail=false` 为**派生快照**（`mode`/`serial`/`slot`/`rootLevel`/`data`/`network`/`props`，无枚举明细）；
+  `detail=true` 为**完整 `StateSnapshot`**（§5.1 结构，含枚举明细）。
 - **可能错误**：`DEVICE_GONE`、`MULTIPLE_DEVICES`、`TRANSPORT_RETRY_EXCEEDED`、`TOOL_MISSING`。
 - **前置条件**：无（任何 adb 可见设备）。
 - **dry-run**：`—`。
@@ -508,6 +513,11 @@
 ### 2.8 `fastboot`（devices/getvar/flash(白名单)/reboot/set_active）与 recovery 域工具（`recovery_sideload`（`adb sideload`）/`recovery_input`（触摸注入））
 
 > 主机侧 `fastboot`（配置 `fastboot_path`）；默认**禁止** `erase`/`format`/`oem *`（§1.3）。
+>
+> **fastboot 域设备解析**：fastboot 态下 `adb devices -l` **不枚举**该设备（fastboot 是独立 USB 协议），
+> 故 fastboot 工具族的目标序列号一律经 `fastboot devices` 解析（§5.2 交叉验证），**不得**走 adb 轻量快照
+> （否则永远「不在可连接状态」）。解析规则同 §3：显式 `serial` > `device.expected_serial` > 唯一一台；
+> 多台未指定 → `MULTIPLE_DEVICES`；无设备/指定不在场 → `DEVICE_GONE`。
 
 #### `fastboot_devices`
 - **用途**：`fastboot devices`。
@@ -526,7 +536,7 @@
 - **返回**：`{ partition, slot, image, sha256, size }`。
 - **可能错误**：`REDLINE`（分区不在白名单/引导链未解锁）、`NOT_AUTHORIZED`、`CONFIRMATION_REQUIRED`、
   `BOOT_IMAGE_INVALID`（§11.4 校验失败）、`TOOL_MISSING`、`DEVICE_GONE`。
-- **前置条件**：fastboot 可见；分区在白名单；boot 镜像校验通过（§11.4，否则**绝不刷**）；`confirmToken` 有效。
+- **前置条件**：fastboot 可见（目标经 `fastboot devices` 解析，§2.8 注）；分区在白名单；boot 镜像校验通过（§11.4，否则**绝不刷**）；`confirmToken` 有效。
 - **审批级**：`boot`/`system`/`recovery` 带前置备份 = **L1**；其余可逆白名单分区 = **L2**；引导链分区 = **L4**（拒绝）。
 - **dry-run**：`√`。
 
@@ -536,14 +546,14 @@
 - **参数**：`target`（enum，`recovery`/`system`/`bootloader`/`edl`，必填）、`confirmToken`（`?`，`recovery`/`system`/`edl` 需确认）。
 - **返回**：`{ target, waitFor: "recovery"|"system"|"fastboot"|"edl" }`。
 - **可能错误**：`REDLINE`（裸 reboot）、`NOT_AUTHORIZED`、`LEVEL_UPGRADE_REQUIRED`、`DEVICE_GONE`。
-- **前置条件**：fastboot 可见；`target=edl` 需 **L3 二次审批**（§1.3.1）。**dry-run**：`√`。
+- **前置条件**：fastboot 可见（目标经 `fastboot devices` 解析，§2.8 注）；`target=edl` 需 **L3 二次审批**（§1.3.1）。**dry-run**：`√`。
 
 #### `fastboot_set_active`
 - **用途**：设置活动槽。**默认禁止**（R2：改活动槽会落到坏槽）；显式配置 `security.allow_set_active`（默认 false）。
 - **参数**：`slot`（enum `_a`/`_b`，必填）、`confirmToken`（必填）。
 - **返回**：`{ slot }`。
 - **可能错误**：`REDLINE`（未解锁）、`NOT_AUTHORIZED`、`DEVICE_GONE`。
-- **前置条件**：`security.allow_set_active=true`。**dry-run**：`√`。
+- **前置条件**：`security.allow_set_active=true`（目标经 `fastboot devices` 解析，§2.8 注）。**dry-run**：`√`。
 
 #### `recovery_sideload`
 - **命名理由**：实际执行的是 **`adb -s <serial> sideload <file>`**，属 **recovery 域**（不是 fastboot 命令），

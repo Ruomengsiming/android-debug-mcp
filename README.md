@@ -74,7 +74,7 @@ python -m android_debug_mcp.server
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}
 // ← 响应
 {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},
-  "serverInfo":{"name":"android-debug-mcp","version":"0.2.0"}}}
+  "serverInfo":{"name":"android-debug-mcp","version":"0.2.1"}}}
 ```
 
 ### 第 2 步：列出工具 `tools/list`
@@ -128,7 +128,7 @@ python -m android_debug_mcp.server
 
 | 工具 | 审批级 | 阶段 | 说明 |
 |---|---|---|---|
-| `device_status` | L0 | P1 | 设备状态快照（§5.1），写操作闸一以此为准 |
+| `device_status` | L0 | P1 | 设备状态快照（§5.1），写操作闸一以此为准；默认精简（`detail=true` 才内联枚举明细） |
 | `device_props` | L0 | P1 | 读 getprop（`pattern`/`keys` 过滤） |
 | `device_partitions` | L0 | P1 | 枚举分区表（`/proc/partitions`；fastboot 域走 `getvar`） |
 | `device_mounts` | L0 | P1 | 解析 `/proc/self/mountinfo`，`is_mount_point` 查询 |
@@ -194,6 +194,9 @@ python -m android_debug_mcp.server
 | `power_sample` | L1 | P1 | CPU/内存采样（可后台） |
 
 ### 3.8 fastboot 族（5）
+
+> fastboot 态下 `adb devices -l` 不枚举设备（独立 USB 协议），故 fastboot 工具族的目标序列号
+> 一律经 `fastboot devices` 解析（`flash`/`reboot`/`set_active` 已接入），不走 adb 轻量快照。
 
 | 工具 | 审批级 | 阶段 | 说明 |
 |---|---|---|---|

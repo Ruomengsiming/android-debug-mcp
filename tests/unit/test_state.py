@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from android_debug_mcp import config as configmod
 from android_debug_mcp.errors import ErrorCode, MCPError
-from android_debug_mcp.state import StateManager, _first_iface, parse_probe
+from android_debug_mcp.state import StateManager, _first_iface, parse_probe, without_detail
 
 
 class StubConfig:
@@ -547,6 +547,131 @@ class TestIsFresh(unittest.TestCase):
     def test_none(self):
         state = make_state()
         self.assertFalse(state.is_fresh(None))
+
+
+class _ExecResult:
+    def __init__(self, exit_code=0, stdout="", stderr=""):
+        self.exit_code = exit_code
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+_PROBE_SAMPLE = (
+    "PROBE_V1\n"
+    "prop.ro.boot.slot_suffix=_a\n"
+    "prop.ro.debuggable=1\n"
+    "mount:/data|f2fs|rw\n"
+    "partition:boot|32768|_a|block\n"
+    "iface:wlan0|up|192.168.1.5|100|200|300|400|5\n"
+    "route:wlan0|00000000|0101A8C0|0|0003\n"
+    "idUid=0\n"
+    "recoveryBin=0\n"
+    "suContext=none\n"
+    "dataMountKnown=1\n"
+    "dataMountPoint=1\n"
+    "dataFstype=f2fs\n"
+    "dataRw=1\n"
+    "dataLocalTmpReady=1\n"
+    "dataMountOpts=rw,seclabel\n"
+    "END\n"
+)
+
+_BASE_SAMPLE = {
+    "mode": "system",
+    "serial": "TEST123",
+    "modeEvidence": {"adbTransport": "device", "fastbootSerial": None},
+    "slot": "unknown",
+    "slotTrusted": False,
+    "rootLevel": "unknown",
+    "data": {"mounted": None, "writable": None, "decrypted": None, "localTmpReady": None},
+    "network": {"ifaces": [], "defaultRoutes": [], "wifiIface": None, "cellIface": None},
+    "props": {},
+    "probedAt": 1000,
+    "staleAfterMs": 3000,
+}
+
+
+class _SnapshotTransport:
+    def __init__(self, probe_out=_PROBE_SAMPLE):
+        self._probe_out = probe_out
+
+    def device_status(self, serial=None):
+        return dict(_BASE_SAMPLE)
+
+    def push(self, serial, local, remote, *, timeout_ms=None):
+        return _ExecResult(0, "", "")
+
+    def run_remote_script(self, serial, remote_path, args=None, *, timeout_ms=None):
+        return _ExecResult(0, self._probe_out, "")
+
+
+class _SnapshotExec:
+    def __init__(self):
+        self.staged = []
+
+    def stage_script(self, *a, **k):
+        import os
+        import tempfile
+
+        fd, path = tempfile.mkstemp(prefix="adm_state_", suffix=".sh")
+        os.close(fd)
+        self.staged.append(path)
+        return path
+
+
+class TestSnapshotDetail(unittest.TestCase):
+    """§5.1：detail=false 裁剪枚举明细（mounts/partitions/ifaces/routes），detail=true 内联。"""
+
+    def _state(self):
+        return StateManager(StubConfig(), _SnapshotTransport(), _SnapshotExec(), now=lambda: 2.0)
+
+    def test_default_strips_detail(self):
+        snap = self._state().snapshot("TEST123")
+        for key in ("mounts", "partitions", "ifaces", "routes"):
+            self.assertNotIn(key, snap)
+        # 判据字段保留。
+        self.assertEqual(snap["mode"], "system")
+        self.assertEqual(snap["serial"], "TEST123")
+        self.assertIn("rootLevel", snap)
+        self.assertTrue(snap["data"]["mounted"])
+
+    def test_detail_includes_enumerations(self):
+        snap = self._state().snapshot("TEST123", detail=True)
+        self.assertIn("mounts", snap)
+        self.assertIn("partitions", snap)
+        self.assertIn("ifaces", snap)
+        self.assertIn("routes", snap)
+        self.assertEqual(snap["mounts"][0]["target"], "/data")
+
+    def test_cache_respects_detail(self):
+        state = self._state()
+        full = state.snapshot("TEST123", detail=True)
+        lean = state.snapshot("TEST123")  # 命中缓存 → 裁剪视图
+        self.assertIn("mounts", full)
+        self.assertNotIn("mounts", lean)
+
+    def test_without_detail_keeps_judgment_fields(self):
+        snap = known_snapshot()
+        lean = without_detail(snap)
+        for key in ("mounts", "partitions", "ifaces", "routes"):
+            self.assertNotIn(key, lean)
+        self.assertEqual(lean["mode"], "recovery")
+        self.assertTrue(lean["data"]["mounted"])
+
+
+class TestCompactStatus(unittest.TestCase):
+    """device_status 默认响应精简：去 null 占位噪声，只留关键状态。"""
+
+    def test_compact_drops_placeholder_noise(self):
+        from android_debug_mcp.tools import device
+
+        compact = device._compact_status(dict(_BASE_SAMPLE))
+        self.assertEqual(compact["mode"], "system")
+        self.assertEqual(compact["serial"], "TEST123")
+        self.assertEqual(compact["modeEvidence"]["adbTransport"], "device")
+        # 占位噪声字段（未探针 → null 数组/对象）不应回给客户端。
+        for key in ("data", "network", "props", "slotTrusted", "rootLevel"):
+            self.assertNotIn(key, compact)
 
 
 if __name__ == "__main__":

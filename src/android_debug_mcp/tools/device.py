@@ -35,6 +35,7 @@ def register(registry: ToolRegistry) -> None:
                 "type": "object",
                 "properties": {
                     "refresh": {"type": "boolean", "description": "true=强制重跑越过缓存"},
+                    "detail": {"type": "boolean", "description": "true=返回完整 StateSnapshot（含 mounts/partitions/ifaces/routes 枚举明细）；默认 false=精简视图"},
                     "serial": SERIAL_ARG,
                 },
                 "additionalProperties": False,
@@ -132,15 +133,32 @@ def device_list(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
 
 def device_status(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     refresh = arg_bool(params, "refresh", False)
+    detail = arg_bool(params, "detail", False)
     serial = arg_str(params, "serial")
-    # refresh=true → 完整状态快照（含设备侧探针：/data 挂载/可写/本地 tmp 就绪）。
+    # detail=true → 完整状态快照（含探针 + 枚举明细）。
     # 探针为只读（T9：不再做真实写入探活），故 L0 只读工具可安全触发。
-    # refresh=false → 传输层轻量快照（adb devices -l），供高频只读调用。
-    if refresh:
+    # refresh=false 且 detail=false → 传输层轻量快照，精简后只回关键状态（不给 null 占位噪声）。
+    if refresh or detail:
         state = state_mgr(ctx)
         if state is not None:
-            return state.snapshot(serial, refresh=True)
-    return read_only_snapshot(ctx, serial)
+            return state.snapshot(serial, refresh=refresh, detail=detail)
+    return _compact_status(read_only_snapshot(ctx, serial))
+
+
+def _compact_status(base: Dict[str, Any]) -> Dict[str, Any]:
+    """默认轻量快照的精简视图：只留客户端关心的关键状态，去掉 null 占位噪声。
+
+    判据字段（mode/serial/modeEvidence）保持可达；data/network 等为「尚未探针」的占位，
+    客户端要判据请 refresh=true。
+    """
+    return {
+        "mode": base.get("mode"),
+        "serial": base.get("serial"),
+        "slot": base.get("slot"),
+        "modeEvidence": {"adbTransport": (base.get("modeEvidence") or {}).get("adbTransport")},
+        "probedAt": base.get("probedAt"),
+        "staleAfterMs": base.get("staleAfterMs"),
+    }
 
 
 def device_props(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
