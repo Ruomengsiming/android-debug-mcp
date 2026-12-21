@@ -28,14 +28,14 @@ from ._common import (
     policy_engine,
     push_script,
     read_only_snapshot,
+    remote_tmp_path,
+    run_script_checked,
     state_mgr,
     wait_file_stable,
 )
 
-_NET_IFACES_REMOTE = "/tmp/.adm_net_ifaces.sh"
-_NET_ROUTES_REMOTE = "/tmp/.adm_net_routes.sh"
-_NET_DNS_REMOTE = "/tmp/.adm_net_dns.sh"
-_NET_VERIFY_REMOTE = "/tmp/.adm_net_verify.sh"
+# 设备侧脚本落盘路径统一走域感知（见 _common.remote_tmp_path）：system 态无 /tmp，
+# 必须 /data/local/tmp；recovery 态 /tmp（tmpfs 恒存在）。不再硬编码 /tmp（MIX4 实机根因）。
 
 _CAPTURES: Dict[str, Dict[str, Any]] = {}
 
@@ -90,6 +90,9 @@ fi
 echo "--props--"
 getprop net.dns1 2>/dev/null
 getprop net.dns2 2>/dev/null
+# Android 10+ 无 resolv.conf/net.dns*；DNS 在 dumpsys connectivity 的 LinkProperties。
+echo "--dumpsys--"
+dumpsys connectivity 2>/dev/null | grep 'DnsAddresses' | grep -oE '[0-9]{1,3}(\\.[0-9]{1,3}){3}' | sort -u | head -n 4
 """
 
 _NET_VERIFY = """#!/system/bin/sh
@@ -260,8 +263,9 @@ def net_interfaces(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     iface = arg_str(params, "iface")
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
-    push_script(ctx, serial, _NET_IFACES, _NET_IFACES_REMOTE)
-    res = ctx.transport.run_remote_script(serial, _NET_IFACES_REMOTE, [iface or ""], timeout_ms=None)
+    remote = remote_tmp_path(base, ".adm_net_ifaces.sh")
+    push_script(ctx, serial, _NET_IFACES, remote)
+    res = run_script_checked(ctx, serial, remote, [iface or ""], timeout_ms=None, what="net_interfaces 脚本")
     interfaces: List[Dict[str, Any]] = []
     for line in res.stdout.splitlines():
         parts = line.split("|")
@@ -286,8 +290,9 @@ def net_routes(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     iface = arg_str(params, "iface")
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
-    push_script(ctx, serial, _NET_ROUTES, _NET_ROUTES_REMOTE)
-    res = ctx.transport.run_remote_script(serial, _NET_ROUTES_REMOTE, [iface or ""], timeout_ms=None)
+    remote = remote_tmp_path(base, ".adm_net_routes.sh")
+    push_script(ctx, serial, _NET_ROUTES, remote)
+    res = run_script_checked(ctx, serial, remote, [iface or ""], timeout_ms=None, what="net_routes 脚本")
     routes: List[Dict[str, Any]] = []
     in_ip = False
     for line in res.stdout.splitlines():
@@ -320,17 +325,26 @@ def net_routes(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
 def net_dns(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
-    push_script(ctx, serial, _NET_DNS, _NET_DNS_REMOTE)
-    res = ctx.transport.run_remote_script(serial, _NET_DNS_REMOTE, [], timeout_ms=None)
+    remote = remote_tmp_path(base, ".adm_net_dns.sh")
+    push_script(ctx, serial, _NET_DNS, remote)
+    res = run_script_checked(ctx, serial, remote, [], timeout_ms=None, what="net_dns 脚本")
     servers: List[str] = []
     props: Dict[str, str] = {}
     in_props = False
+    in_dumpsys = False
     for line in res.stdout.splitlines():
         line = line.strip()
         if line == "--props--":
             in_props = True
             continue
-        if in_props:
+        if line == "--dumpsys--":
+            in_props = False
+            in_dumpsys = True
+            continue
+        if in_dumpsys:
+            if line and line not in servers:
+                servers.append(line)
+        elif in_props:
             if line:
                 props.setdefault("net.dns%d" % (len(props) + 1), line)
         elif line.startswith("nameserver"):
@@ -374,9 +388,11 @@ def net_verify(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         if decision.get("action") == "plan":
             return decision["payload"]
 
-    push_script(ctx, serial, _NET_VERIFY, _NET_VERIFY_REMOTE)
-    res = ctx.transport.run_remote_script(
-        serial, _NET_VERIFY_REMOTE, [iface, target, str(count), "1" if restore else "0"], timeout_ms=None
+    verify_sh = remote_tmp_path(base, ".adm_net_verify.sh")
+    push_script(ctx, serial, _NET_VERIFY, verify_sh)
+    res = run_script_checked(
+        ctx, serial, verify_sh, [iface, target, str(count), "1" if restore else "0"],
+        timeout_ms=None, what="net_verify 脚本",
     )
     out = _parse_kv(res.stdout)
     sent = _to_int(out.get("sent"))
@@ -406,10 +422,12 @@ def net_verify(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
 def net_capture_start(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     iface = arg_str(params, "iface")
     filter_ = arg_str(params, "filter")
-    remote_file = arg_str(params, "remoteFile", default="/tmp/.adm_capture.pcap")
     confirm_token = arg_str(params, "confirmToken")
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
+    remote_file = arg_str(params, "remoteFile")
+    if not remote_file:
+        remote_file = remote_tmp_path(base, ".adm_capture.pcap")
     policy = policy_engine(ctx)
     plan = {"tool": "net_capture_start", "iface": iface, "filter": filter_, "remoteFile": remote_file,
             "state": {"serial": serial, "mode": base.get("mode")}}
@@ -438,9 +456,9 @@ def net_capture_start(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         cmd += " -f " + _quote_filter(filter_)
     cmd += " -w " + remote_file
     script = "#!/system/bin/sh\n" + cmd + "\n"
-    script_remote = "/tmp/.adm_capture_" + uuid.uuid4().hex[:8] + ".sh"
+    script_remote = remote_tmp_path(base, ".adm_capture_" + uuid.uuid4().hex[:8] + ".sh")
     push_script(ctx, serial, script, script_remote)
-    job_id = shell_mod.start_bg_job(ctx, serial, script_remote, [], "/tmp/.adm_capture_out.txt", "shell")
+    job_id = shell_mod.start_bg_job(ctx, serial, script_remote, [], remote_tmp_path(base, ".adm_capture_out.txt"), "shell")
     capture_id = uuid.uuid4().hex[:12]
     _CAPTURES[capture_id] = {"jobId": job_id, "serial": serial, "remoteFile": remote_file}
     return {"captureId": capture_id, "remoteFile": remote_file}
@@ -461,7 +479,8 @@ def net_capture_stop(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     serial = cap["serial"]
     # 中断抓包（KILL，属本工具域内清理，不走 L2 闸）。
     _signal_capture(ctx, cap["jobId"])
-    info = wait_file_stable(ctx, serial, cap["remoteFile"], timeout_ms=60000)
+    base = read_only_snapshot(ctx)
+    info = wait_file_stable(ctx, serial, cap["remoteFile"], timeout_ms=60000, base=base)
     if not pull_local:
         import tempfile
         fd, local = tempfile.mkstemp(prefix="adm_capture_", suffix=".pcap")
@@ -550,14 +569,16 @@ def _quote_filter(f: str) -> str:
 
 
 def _signal_capture(ctx: Any, job_id: str) -> None:
-    try:
-        from .shell import _BG_SIGNAL, _BG_SIGNAL_REMOTE, _JOBS, _push_helper
-        job = _JOBS.get(job_id)
-        if job is None:
-            return
-        _push_helper(ctx, job["serial"], _BG_SIGNAL, _BG_SIGNAL_REMOTE)
-        ctx.transport.run_remote_script(
-            job["serial"], _BG_SIGNAL_REMOTE, [job["pidFile"], job["script"], "KILL"], timeout_ms=None
-        )
-    except Exception:
-        pass
+    """中断抓包作业（复用 shell 后台作业通道；域感知路径 + 退出码校验，绝不静默失效）。"""
+    from .shell import _BG_SIGNAL, _JOBS, _push_helper
+
+    job = _JOBS.get(job_id)
+    if job is None:
+        return
+    serial = job["serial"]
+    signal_remote = remote_tmp_path(job.get("base"), ".adm_bg_signal.sh")
+    _push_helper(ctx, serial, _BG_SIGNAL, signal_remote)
+    run_script_checked(
+        ctx, serial, signal_remote, [job["pidFile"], job["script"], "KILL"],
+        timeout_ms=None, what="抓包中断脚本",
+    )

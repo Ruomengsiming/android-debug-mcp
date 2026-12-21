@@ -336,15 +336,15 @@ def _decode_scanlines(png, width, rows):
 
 
 class TestRecoveryScreenshotDispatch(unittest.TestCase):
-    def test_system_mode_uses_screencap(self):
-        t = FakeTransport(mode="system", run_results=[ExecResult(0, "", "")], pull_bytes=_tiny_png())
+    def test_system_mode_rejected(self):
+        # recovery_screenshot 只服务 recovery 域（职责单一）；system 域用 logs_screenshot。
+        t = FakeTransport(mode="system")
         ctx = make_ctx(transport=t)
-        result = fastboot.recovery_screenshot({}, ctx)
-        self.assertEqual(result["channel"], "screencap")
-        self.assertFalse(result["verified"])
-        self.assertEqual((result["width"], result["height"]), (2, 2))
-        self.assertTrue(os.path.exists(result["localPath"]))
-        self.assertTrue(any(c[0] == "run_adb" and "screencap" in c[1] for c in t.calls))
+        with self.assertRaises(MCPError) as cm:
+            fastboot.recovery_screenshot({}, ctx)
+        self.assertEqual(cm.exception.code, ErrorCode.WRONG_MODE)
+        self.assertIn("logs_screenshot", cm.exception.hint)
+        self.assertEqual(cm.exception.evidence.get("allowed"), ["recovery"])
 
     def test_recovery_mode_uses_drm_probe(self):
         t = FakeTransport(

@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import struct
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ..errors import ErrorCode, MCPError
 from ..registry import Tool, ToolRegistry
@@ -25,26 +25,25 @@ from ._common import (
     full_snapshot,
     push_script,
     read_only_snapshot,
+    remote_tmp_path,
     require_mode_readonly,
+    run_script_checked,
     run_shell,
     state_mgr,
     wait_file_stable,
 )
 
-_DMESG_REMOTE = "/tmp/.adm_dmesg_dump.sh"
-_LOGCAT_REMOTE = "/tmp/.adm_logcat_dump.sh"
-_BG_REMOTE = "/tmp/.adm_cmd_bg.sh"
-
 _DMESG_DUMP = """#!/system/bin/sh
 # dmesg_dump.sh <out> <filter> <tail>
 # 禁止 dmesg -c（R16/F29）；只 dmesg > 文件。
+# adb shell 丢弃空字符串参数 → filter 用哨兵 "-" 占位（防错位）。
 dmesg > "$1" 2>/dev/null
 rc=$?
 if [ "$rc" -ne 0 ]; then
   echo "dmesg_rc=$rc"
   exit "$rc"
 fi
-if [ -n "$2" ]; then
+if [ -n "$2" ] && [ "$2" != "-" ]; then
   grep -E "$2" "$1" > "$1.f" 2>/dev/null
   mv "$1.f" "$1"
 fi
@@ -57,7 +56,12 @@ echo "bytes=$(wc -c < "$1" 2>/dev/null | tr -d ' ')"
 
 _LOGCAT_DUMP = """#!/system/bin/sh
 # logcat_dump.sh <out> <tag> <level> <pid> <buffer>
+# adb shell 会丢弃空字符串参数 → 可选参数用哨兵 "-" 占位（"-"=空），防错位（MIX4 实机：
+# 空参被丢后 $2 误取 buffer 值，logcat -d -s all:* 过滤出 0 行）。
 out="$1"; tag="$2"; level="$3"; pid="$4"; buffer="$5"
+[ "$tag" = "-" ] && tag=""
+[ "$level" = "-" ] && level=""
+[ "$pid" = "-" ] && pid=""
 : > "$out"
 args=""
 if [ -n "$buffer" ]; then
@@ -209,21 +213,24 @@ def logs_dmesg(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         if state is not None:
             state.require_root(snap, "logs_dmesg")
 
-    out_path = "/tmp/.adm_dmesg.txt"
-    push_script(ctx, serial, _DMESG_DUMP, _DMESG_REMOTE)
+    out_path = remote_tmp_path(base, ".adm_dmesg.txt")
+    remote = remote_tmp_path(base, ".adm_dmesg_dump.sh")
+    push_script(ctx, serial, _DMESG_DUMP, remote)
+    # 不用 run_script_checked：dmesg 非 root 失败是「能力缺失 U3」而非路径/执行问题，
+    # 必须映射为 NO_ROOT（checked 会把它误报成 BUSINESS_FAILURE，hint 误导）。
     res = ctx.transport.run_remote_script(
-        serial, _DMESG_REMOTE, [out_path, filter_ or "", str(tail or 0)], timeout_ms=None
+        serial, remote, [out_path, filter_ or "-", str(tail or 0)], timeout_ms=None
     )
     if res.exit_code != 0:
         raise MCPError(
             ErrorCode.NO_ROOT,
             f"dmesg 不可读（exit={res.exit_code}）",
-            hint="非 root 系统侧 dmesg 属能力缺失（U3），切 root 域取证",
+            hint="非 root 系统侧 dmesg 属能力缺失（U3），切 root 域取证（本机 rootLevel=magisk）",
             evidence={"exitCode": res.exit_code, "stderr": res.stderr[:256]},
             level="L0",
             actionable="blocker",
         )
-    info = _file_info(ctx, serial, out_path)
+    info = _file_info(ctx, serial, out_path, base=base)
     bytes_ = info.get("bytes", 0)
     if not pull_local:
         # 未指定 pullLocal：拉到当前目录临时文件，返回路径。
@@ -264,13 +271,18 @@ def logs_logcat(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     base = require_mode_readonly(ctx, ("system",), "logs_logcat", arg_str(params, "serial"))
     serial = base["serial"]
 
-    out_path = "/tmp/.adm_logcat.txt"
-    push_script(ctx, serial, _LOGCAT_DUMP, _LOGCAT_REMOTE)
-    res = ctx.transport.run_remote_script(
+    out_path = remote_tmp_path(base, ".adm_logcat.txt")
+    remote = remote_tmp_path(base, ".adm_logcat_dump.sh")
+    push_script(ctx, serial, _LOGCAT_DUMP, remote)
+    res = run_script_checked(
+        ctx,
         serial,
-        _LOGCAT_REMOTE,
-        [out_path, tag or "", level or "", str(pid or 0), buffer_],
+        remote,
+        # 可选参数必须传哨兵 "-" 而非空串：adb shell 会丢弃空字符串参数（MIX4 实机验证
+        # argc 从 5 变 2），导致剩余参数左移错位 → logcat -s all:* 静默 0 行。
+        [out_path, tag or "-", level or "-", str(pid) if pid is not None else "-", buffer_],
         timeout_ms=None,
+        what="logcat 采集脚本",
     )
     if res.exit_code != 0:
         raise MCPError(
@@ -293,9 +305,9 @@ def logs_bugreport(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     timeout_ms = arg_int(params, "timeoutMs", default=None)
     base = require_mode_readonly(ctx, ("system",), "logs_bugreport", arg_str(params, "serial"))
     serial = base["serial"]
-    remote_zip = "/tmp/.adm_bugreport.zip"
-    job = _start_bg_cmd(ctx, serial, "bugreport " + remote_zip, remote_zip)
-    info = wait_file_stable(ctx, serial, remote_zip, timeout_ms=timeout_ms)
+    remote_zip = remote_tmp_path(base, ".adm_bugreport.zip")
+    job = _start_bg_cmd(ctx, serial, "bugreport " + remote_zip, remote_zip, base)
+    info = wait_file_stable(ctx, serial, remote_zip, timeout_ms=timeout_ms, base=base)
     if not info.get("exists"):
         raise MCPError(
             ErrorCode.SHELL_TIMEOUT,
@@ -329,7 +341,7 @@ def logs_screenshot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     display = arg_int(params, "display", default=None)
     base = require_mode_readonly(ctx, ("system",), "logs_screenshot", arg_str(params, "serial"))
     serial = base["serial"]
-    remote_png = "/tmp/.adm_screenshot.png"
+    remote_png = remote_tmp_path(base, ".adm_screenshot.png")
     argv = ["screencap", remote_png]
     if display is not None:
         argv = ["screencap", "-d", str(display), remote_png]
@@ -371,7 +383,7 @@ def logs_screenrecord(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     base = require_mode_readonly(ctx, ("system",), "logs_screenrecord", arg_str(params, "serial"))
     serial = base["serial"]
     policy = ctx.policy if hasattr(ctx, "policy") else None
-    remote_mp4 = "/tmp/.adm_screenrecord.mp4"
+    remote_mp4 = remote_tmp_path(base, ".adm_screenrecord.mp4")
     plan = {"tool": "logs_screenrecord", "durationSec": duration, "remoteFile": remote_mp4, "bitrate": bitrate}
     if policy is not None:
         decision = policy.enforce(
@@ -383,8 +395,8 @@ def logs_screenrecord(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     if bitrate is not None:
         cmd += f" --bit-rate {bitrate}"
     cmd += " " + remote_mp4
-    job = _start_bg_cmd(ctx, serial, cmd, remote_mp4)
-    info = wait_file_stable(ctx, serial, remote_mp4, timeout_ms=duration * 1000 + 60000)
+    job = _start_bg_cmd(ctx, serial, cmd, remote_mp4, base)
+    info = wait_file_stable(ctx, serial, remote_mp4, timeout_ms=duration * 1000 + 60000, base=base)
     if not info.get("exists"):
         raise MCPError(
             ErrorCode.SHELL_TIMEOUT,
@@ -426,15 +438,15 @@ def _cat(ctx: Any, serial: str, remote: str) -> str:
     return res.stdout
 
 
-def _file_info(ctx: Any, serial: str, remote: str) -> Dict[str, Any]:
+def _file_info(ctx: Any, serial: str, remote: str, *, base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     from ._common import file_info
-    return file_info(ctx, serial, remote)
+    return file_info(ctx, serial, remote, base=base)
 
 
-def _start_bg_cmd(ctx: Any, serial: str, cmdline: str, output: str) -> str:
+def _start_bg_cmd(ctx: Any, serial: str, cmdline: str, output: str, base: Optional[Dict[str, Any]]) -> str:
     """把一条设备命令写成脚本落盘后后台执行（命令内容受信/白名单构造，不含用户输入注入）。"""
     script_content = "#!/system/bin/sh\n" + cmdline + "\n"
-    script_remote = "/tmp/.adm_cmd_" + _token() + ".sh"
+    script_remote = remote_tmp_path(base, ".adm_cmd_" + _token() + ".sh")
     push_script(ctx, serial, script_content, script_remote)
     return shell_mod.start_bg_job(ctx, serial, script_remote, [], output, "shell")
 

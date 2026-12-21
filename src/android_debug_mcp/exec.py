@@ -66,13 +66,17 @@ class BackgroundJob:
 def run_host(
     cmd_args: Sequence[str],
     *,
-    timeout_ms: int,
+    timeout_ms: Optional[int],
     cwd: Optional[str] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> ExecResult:
     """宿主侧执行**参数数组**命令（shell=False），带超时。
 
     cmd_args 形如 [adb_path, "-s", serial, "shell", "id"]——绝不拼接成字符串。
+    `timeout_ms=None` = **显式不设超时**（长操作如 fastboot flash）；不是「用默认值」。
+    过去这里是 `timeout_ms: int` 且直接 `timeout_ms / 1000.0`，传 None 会抛
+    `TypeError: NoneType / float`（MIX4 实机暴露：fastboot_flash/reboot/set_active），
+    现改为 Optional 并显式归一化，语义不再靠崩溃来传达。
     触及 timeout_ms → 抛 SHELL_TIMEOUT（§6.1 不重试同参数，转后台）。
     """
     args = [str(a) for a in cmd_args]
@@ -84,12 +88,13 @@ def run_host(
             level="L0",
             actionable="blocker",
         )
+    timeout_s: Optional[float] = None if timeout_ms is None else timeout_ms / 1000.0
     try:
         proc = subprocess.run(
             args,
             shell=False,
             capture_output=True,
-            timeout=timeout_ms / 1000.0,
+            timeout=timeout_s,
             cwd=cwd,
             env=env,
         )

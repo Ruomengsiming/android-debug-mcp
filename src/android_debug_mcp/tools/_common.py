@@ -25,6 +25,54 @@ ANNOT_WRITE = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint":
 # 设备类工具的 `serial` 参数定义（多设备支持，§2 设计）：缺省按 resolve_serial。
 SERIAL_ARG = {"type": "string", "description": "目标设备序列号；缺省按 resolve_serial"}
 
+# 设备侧可写临时根目录（域感知，§2.6）：recovery 态 tmpfs `/tmp` 恒存在；
+# **system 态 Android 无标准 `/tmp`**（实测 MIX4：`adb push` 到 `/tmp/*` 落不了盘 → exit 127），
+# 必须用 `/data/local/tmp`（shell 可写、Android 标准位置）。
+# 选择依据：传输层 modeEvidence.adbTransport（"recovery" → /tmp；"device" → /data/local/tmp）。
+_RECOVERY_TMP = "/tmp"
+_SYSTEM_TMP = "/data/local/tmp"
+
+
+def remote_tmp_dir(base: Optional[Dict[str, Any]]) -> str:
+    """按域选设备侧可写临时根目录。base 可为 state 快照或 transport 轻量快照。
+
+    判不出/未知/离线 → 保守取 /data/local/tmp（system 域最常见；recovery 探针路径由
+    调用方显式传 base 覆盖）。绝不用 `/tmp` 作为未知态的默认——那是本 bug 的源头。
+    """
+    adb_t = (base or {}).get("modeEvidence", {}).get("adbTransport")
+    if adb_t == "recovery":
+        return _RECOVERY_TMP
+    return _SYSTEM_TMP
+
+
+def remote_tmp_path(base: Optional[Dict[str, Any]], name: str) -> str:
+    """域感知的设备侧临时文件路径：`<root>/<name>`。"""
+    return remote_tmp_dir(base) + "/" + str(name).lstrip("/")
+
+
+def remote_failure(
+    what: str, remote: str, res: Any, *, hint: Optional[str] = None
+) -> MCPError:
+    """脚本推送/执行失败统一错误（§1.4）。exit 127/126 类（文件不存在/不可执行）
+    是环境/路径问题而非瞬态 → actionable=blocker，避免 AI 无效重试（本 bug 的教训）。"""
+    if hint is None:
+        hint = (
+            f"设备侧 {what} 失败；system 态脚本应放 {_SYSTEM_TMP}（recovery 用 {_RECOVERY_TMP}），"
+            "确认 adb push/exec 通道正常"
+        )
+    return MCPError(
+        ErrorCode.BUSINESS_FAILURE,
+        f"{what} 失败（exit {getattr(res, 'exit_code', '?')}）",
+        hint=hint,
+        evidence={
+            "remote": remote,
+            "exitCode": getattr(res, "exit_code", None),
+            "stderr": (getattr(res, "stderr", "") or "")[:256],
+        },
+        level="L0",
+        actionable="blocker",
+    )
+
 
 def state_mgr(ctx: Any) -> Any:
     return getattr(ctx, "state", None)
@@ -140,6 +188,26 @@ def run_shell(ctx: Any, serial: str, *argv: Any, timeout_ms: Optional[int] = Non
     )
 
 
+def run_script_checked(
+    ctx: Any,
+    serial: str,
+    remote: str,
+    args: Optional[Sequence[Any]] = None,
+    *,
+    timeout_ms: Optional[int] = None,
+    what: str = "设备侧脚本",
+) -> Any:
+    """执行已落盘脚本并校验退出码：非 0 → 报错。
+
+    退出码不校验是本库最危险的一类静默失败：脚本不存在（exit 127）时 stdout 为空，
+    上层把它当成「设备确实没数据」，返回 ok:true + 空/全 null——比直接报错更误导。
+    """
+    res = ctx.transport.run_remote_script(serial, remote, args, timeout_ms=timeout_ms)
+    if res.exit_code != 0:
+        raise remote_failure(what, remote, res)
+    return res
+
+
 def stage_push_run(
     ctx: Any,
     serial: str,
@@ -148,16 +216,23 @@ def stage_push_run(
     *,
     timeout_ms: Optional[int] = None,
     remote: Optional[str] = None,
+    base: Optional[Dict[str, Any]] = None,
 ) -> Any:
-    """stage → push → run → cleanup。设备侧唯一复杂命令通道（脚本落盘执行，绝不内联）。"""
+    """stage → push → run → cleanup。设备侧唯一复杂命令通道（脚本落盘执行，绝不内联）。
+
+    `base` 传入状态快照后，缺省 remote 走域感知目录（§remote_tmp_dir）。
+    push 与 run 的退出码均校验（失败即抛错，绝不静默空返回）。
+    """
     execmod = ctx.exec
     t = ctx.transport
     local = execmod.stage_script(script_content)
     if remote is None:
-        remote = "/tmp/.adm_tool_" + uuid.uuid4().hex[:8] + ".sh"
+        remote = remote_tmp_path(base, ".adm_tool_" + uuid.uuid4().hex[:8] + ".sh")
     try:
-        t.push(serial, local, remote, timeout_ms=timeout_ms)
-        return t.run_remote_script(serial, remote, args, timeout_ms=timeout_ms)
+        pres = t.push(serial, local, remote, timeout_ms=timeout_ms)
+        if pres.exit_code != 0:
+            raise remote_failure("设备侧脚本推送", remote, pres)
+        return run_script_checked(ctx, serial, remote, args, timeout_ms=timeout_ms)
     finally:
         try:
             os.unlink(local)
@@ -165,7 +240,6 @@ def stage_push_run(
             pass
 
 
-_SIZE_REMOTE = "/tmp/.adm_size.sh"
 _SIZE_SCRIPT = """#!/system/bin/sh
 # size.sh <path>
 if [ -f "$1" ]; then
@@ -178,12 +252,23 @@ fi
 """
 
 
+def size_remote(base: Optional[Dict[str, Any]]) -> str:
+    """size.sh 的落盘路径（域感知；供「等文件落定」轮询）。"""
+    return remote_tmp_path(base, ".adm_size.sh")
+
+
 def push_script(ctx: Any, serial: str, content: str, remote: str, *, timeout_ms: Optional[int] = None) -> None:
-    """推送固定内容的设备侧脚本（内容受信，不含用户输入）。"""
+    """推送固定内容的设备侧脚本（内容受信，不含用户输入）。
+
+    推送失败（目录不存在/不可写，如 system 态误用 `/tmp`）→ 报错；绝不静默，
+    否则后续 run 会以 exit 127 崩或被当成空结果。
+    """
     execmod = ctx.exec
     local = execmod.stage_script(content)
     try:
-        ctx.transport.push(serial, local, remote, timeout_ms=timeout_ms)
+        pres = ctx.transport.push(serial, local, remote, timeout_ms=timeout_ms)
+        if pres.exit_code != 0:
+            raise remote_failure("设备侧脚本推送", remote, pres)
     finally:
         try:
             os.unlink(local)
@@ -191,10 +276,11 @@ def push_script(ctx: Any, serial: str, content: str, remote: str, *, timeout_ms:
             pass
 
 
-def file_info(ctx: Any, serial: str, path: str) -> Dict[str, Any]:
+def file_info(ctx: Any, serial: str, path: str, *, base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """设备端文件存在性与字节数（供「等文件落定」轮询）。"""
-    push_script(ctx, serial, _SIZE_SCRIPT, _SIZE_REMOTE)
-    res = ctx.transport.run_remote_script(serial, _SIZE_REMOTE, [path], timeout_ms=None)
+    size_sh = size_remote(base)
+    push_script(ctx, serial, _SIZE_SCRIPT, size_sh)
+    res = run_script_checked(ctx, serial, size_sh, [path], timeout_ms=None, what="设备侧 size.sh")
     out: Dict[str, Any] = {"exists": False, "bytes": 0}
     for line in res.stdout.splitlines():
         line = line.strip()
@@ -215,6 +301,7 @@ def wait_file_stable(
     *,
     timeout_ms: Optional[int] = None,
     poll_ms: Optional[int] = None,
+    base: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """轮询设备端文件直到存在且大小连续两轮不变（取证/录屏等落定判据）。"""
     if timeout_ms is None:
@@ -226,7 +313,7 @@ def wait_file_stable(
     stable = 0
     info = {"exists": False, "bytes": 0}
     while True:
-        info = file_info(ctx, serial, path)
+        info = file_info(ctx, serial, path, base=base)
         if info["exists"] and info["bytes"] == last:
             stable += 1
             if stable >= 1:
@@ -276,6 +363,20 @@ def host_tool(ctx: Any, policy_key: str) -> str:
             actionable="retryable",
         )
     return found
+
+
+def command_output(res: Any) -> str:
+    """取命令有效输出：优先 stdout，空则回落 stderr。
+
+    fastboot（AOSP fastboot.exe，MIX4 实机）把 getvar 结果写在 **stderr**
+    （`current-slot: b` 出现在 stderr，stdout 恒空），`fastboot devices` 却在
+    stdout——同一命令族不同流向。只读 stdout 会让 getvar 恒空值（静默假结果），
+    故统一「stdout 非空用之，否则回落 stderr」，绝不因流向返回空。
+    """
+    out = (getattr(res, "stdout", None) or "").strip()
+    if out:
+        return out
+    return (getattr(res, "stderr", None) or "").strip()
 
 
 def arg_bool(params: Dict[str, Any], key: str, default: bool) -> bool:

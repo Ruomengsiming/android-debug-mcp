@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .errors import ErrorCode, MCPError
+from .tools._common import _SYSTEM_TMP, remote_tmp_path
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 # 状态探针脚本解析顺序（高→低）：显式 path → 包内 data/resources/scripts/state_probe.sh
@@ -26,8 +27,9 @@ _DATA_PROBE_SCRIPT_PATH = (
 )
 _PROBE_SCRIPT_PATH = _PACKAGE_ROOT / "resources" / "scripts" / "state_probe.sh"
 
-# 设备侧探针落盘位置：/tmp（两域均为 tmpfs，恒存在）；不写 /sbin 域（F2）。
-_PROBE_REMOTE = "/tmp/.adm_state_probe.sh"
+# 设备侧探针落盘位置：**域感知**（见 tools._common.remote_tmp_dir）。
+# system 态无 /tmp（Android 正常开机），必须 /data/local/tmp；recovery 态 tmpfs /tmp 恒存在。
+# 由 _run_probe 按 modeEvidence.adbTransport 现算，不再硬编码 /tmp（MIX4 实机 bug 根因）。
 
 # 探针输出协议版本
 _PROBE_VERSION = "PROBE_V1"
@@ -206,10 +208,20 @@ class StateManager:
     # ============================================================
     def _run_probe(self, base: Dict[str, Any]) -> Dict[str, Any]:
         serial = base["serial"]
+        remote = remote_tmp_path(base, ".adm_state_probe.sh")
         local_path = self._exec.stage_script(load_probe_script())
         try:
-            self._transport.push(serial, local_path, _PROBE_REMOTE, timeout_ms=self._timeout_ms())
-            result = self._transport.run_remote_script(serial, _PROBE_REMOTE, timeout_ms=self._timeout_ms())
+            pres = self._transport.push(serial, local_path, remote, timeout_ms=self._timeout_ms())
+            if pres.exit_code != 0:
+                raise MCPError(
+                    ErrorCode.BUSINESS_FAILURE,
+                    f"状态探针推送失败: {remote}",
+                    hint=f"system 态请用 {_SYSTEM_TMP}（recovery 用 /tmp）；确认 adb push 通道",
+                    evidence={"remote": remote, "exitCode": pres.exit_code, "stderr": pres.stderr[:256]},
+                    level="L0",
+                    actionable="blocker",
+                )
+            result = self._transport.run_remote_script(serial, remote, timeout_ms=self._timeout_ms())
         finally:
             try:
                 os.unlink(local_path)
@@ -219,10 +231,13 @@ class StateManager:
             raise MCPError(
                 ErrorCode.BUSINESS_FAILURE,
                 f"状态探针退出码 {result.exit_code}",
-                hint="查看 stderr；检查 /tmp 可写性与 sh 是否存在",
+                hint=(
+                    f"system 态脚本应放 {_SYSTEM_TMP}；exit 127=设备侧文件不存在（路径/目录问题），"
+                    "非可重试瞬态——先 device_props 确认设备在，再查可写目录"
+                ),
                 evidence={"exitCode": result.exit_code, "stderr": result.stderr[:512]},
                 level="L0",
-                actionable="retryable",
+                actionable="blocker",
             )
         return parse_probe(result.stdout)
 

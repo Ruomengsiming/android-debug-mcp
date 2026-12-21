@@ -23,15 +23,19 @@ from ._common import (
     policy_engine,
     push_script,
     read_only_snapshot,
+    remote_tmp_path,
+    run_script_checked,
     state_mgr,
     wait_file_stable,
 )
 
-_POWER_REMOTE = "/tmp/.adm_power_battery.sh"
-_THERMAL_REMOTE = "/tmp/.adm_power_thermal.sh"
-_SAMPLE_REMOTE = "/tmp/.adm_power_sample.sh"
-
+# 设备侧脚本/产物落盘路径统一走域感知（见 _common.remote_tmp_path）：system 态无 /tmp，
+# 必须 /data/local/tmp；recovery 态 /tmp（tmpfs 恒存在）。不再硬编码 /tmp（MIX4 实机根因）。
 _POWER_BATTERY = """#!/system/bin/sh
+# battery.sh：优先读 sysfs（root/权限足够时）；SELinux 常拒 shell 读
+# vendor_sysfs_battery_supply（MIX4 实机：avc denied { search } name=battery），
+# 此时回落 dumpsys battery（system 域标准数据源，shell 可执行）。
+shown=0
 for d in /sys/class/power_supply/*; do
   [ -e "$d" ] || continue
   name=$(basename "$d")
@@ -42,8 +46,27 @@ for d in /sys/class/power_supply/*; do
   vol=$(cat "$d/voltage_now" 2>/dev/null)
   if [ -n "$cap" ] || [ -n "$st" ]; then
     printf '%s|%s|%s|%s|%s|%s\\n' "$name" "$cap" "$st" "$hl" "$tmp" "$vol"
+    shown=1
   fi
 done
+[ "$shown" = "1" ] && exit 0
+o=$(dumpsys battery 2>/dev/null)
+lv=$(printf '%s\\n' "$o" | sed -n 's/^[[:space:]]*level:[[:space:]]*//p')
+stn=$(printf '%s\\n' "$o" | sed -n 's/^[[:space:]]*status:[[:space:]]*//p')
+hln=$(printf '%s\\n' "$o" | sed -n 's/^[[:space:]]*health:[[:space:]]*//p')
+tp=$(printf '%s\\n' "$o" | sed -n 's/^[[:space:]]*temperature:[[:space:]]*//p')
+vl=$(printf '%s\\n' "$o" | sed -n 's/^[[:space:]]*voltage:[[:space:]]*//p')
+case "$stn" in
+  1) sts="Unknown";; 2) sts="Charging";; 3) sts="Discharging";; 4) sts="Not charging";; 5) sts="Full";;
+  *) sts="$stn";;
+esac
+case "$hln" in
+  1) hls="Unknown";; 2) hls="Good";; 3) hls="Overheat";; 4) hls="Dead";; 5) hls="Over voltage";;
+  6) hls="Unspecified failure";; 7) hls="Cold";; *) hls="$hln";;
+esac
+vuv=""
+[ -n "$vl" ] && vuv=$(( vl * 1000 ))
+printf 'battery|%s|%s|%s|%s|%s\\n' "$lv" "$sts" "$hls" "$tp" "$vuv"
 """
 
 _THERMAL = """#!/system/bin/sh
@@ -131,8 +154,9 @@ def register(registry: ToolRegistry) -> None:
 def power_battery(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
-    push_script(ctx, serial, _POWER_BATTERY, _POWER_REMOTE)
-    res = ctx.transport.run_remote_script(serial, _POWER_REMOTE, [], timeout_ms=None)
+    remote = remote_tmp_path(base, ".adm_power_battery.sh")
+    push_script(ctx, serial, _POWER_BATTERY, remote)
+    res = run_script_checked(ctx, serial, remote, [], timeout_ms=None, what="power_battery 脚本")
     level, status, health, temp_c, volt_uv = None, None, None, None, None
     for line in res.stdout.splitlines():
         parts = line.split("|")
@@ -158,8 +182,9 @@ def power_battery(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
 def power_thermal(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
-    push_script(ctx, serial, _THERMAL, _THERMAL_REMOTE)
-    res = ctx.transport.run_remote_script(serial, _THERMAL_REMOTE, [], timeout_ms=None)
+    remote = remote_tmp_path(base, ".adm_power_thermal.sh")
+    push_script(ctx, serial, _THERMAL, remote)
+    res = run_script_checked(ctx, serial, remote, [], timeout_ms=None, what="power_thermal 脚本")
     zones: List[Dict[str, Any]] = []
     for line in res.stdout.splitlines():
         parts = line.split("|")
@@ -176,43 +201,48 @@ def power_sample(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
 
-    remote_out = "/tmp/.adm_power_sample.txt"
+    remote_out = remote_tmp_path(base, ".adm_power_sample.txt")
     if duration_sec is not None:
-        # 后台采样（写 /tmp 输出后拉回）；L1 要求前置状态快照。
+        # 后台采样（写临时目录输出后拉回）；L1 要求前置状态快照。
         snap = full_snapshot(ctx, for_write=True, serial=serial)
         state = state_mgr(ctx)
         if state is not None:
             state.require_known(snap, for_write=True)
-        script = "#!/system/bin/sh\n" + "sh " + _SAMPLE_REMOTE + " " + remote_out + " " + str(interval_ms) + " " + str(duration_sec) + "\n"
-        script_remote = "/tmp/.adm_sample_cmd_" + _token() + ".sh"
+        sample_sh = remote_tmp_path(base, ".adm_power_sample.sh")
+        script = "#!/system/bin/sh\n" + "sh " + sample_sh + " " + remote_out + " " + str(interval_ms) + " " + str(duration_sec) + "\n"
+        script_remote = remote_tmp_path(base, ".adm_sample_cmd_" + _token() + ".sh")
         push_script(ctx, serial, script, script_remote)
-        job_id = shell_mod.start_bg_job(ctx, serial, script_remote, [], "/tmp/.adm_sample_out.txt", "shell")
-        info = wait_file_stable(ctx, serial, remote_out, timeout_ms=duration_sec * 1000 + 120000)
-        if not pull_local:
-            fd, local = tempfile.mkstemp(prefix="adm_power_sample_", suffix=".txt")
-            os.close(fd)
-            os.unlink(local)
-            pull_local = local
-        res = ctx.transport.pull(serial, remote_out, pull_local, timeout_ms=None)
-        if res.exit_code != 0:
-            raise MCPError(
-                ErrorCode.DEVICE_GONE,
-                "采样输出拉取失败",
-                hint="检查设备可达性",
-                evidence={"remote": remote_out, "stderr": res.stderr[:256]},
-                level="L0",
-                actionable="retryable",
-            )
+        job_id = shell_mod.start_bg_job(ctx, serial, script_remote, [], remote_tmp_path(base, ".adm_sample_out.txt"), "shell")
+        info = wait_file_stable(ctx, serial, remote_out, timeout_ms=duration_sec * 1000 + 120000, base=base)
+        pull_local = _pull_sample_output(ctx, serial, remote_out, pull_local)
         samples = _parse_samples(_read_local(pull_local))
         return {"samples": samples, "localPath": pull_local, "jobId": job_id}
-    # 前台单次（或短时）采样
-    push_script(ctx, serial, _SAMPLE, _SAMPLE_REMOTE)
-    res = ctx.transport.run_remote_script(serial, _SAMPLE_REMOTE, [remote_out, str(interval_ms), "1"], timeout_ms=None)
-    samples = _parse_samples(res.stdout.split("samples=")[0] if "samples=" in res.stdout else res.stdout)
-    if pull_local:
-        ctx.transport.pull(serial, remote_out, pull_local, timeout_ms=None)
-        samples = _parse_samples(_read_local(pull_local))
+    # 前台单次（或短时）采样：数据写设备端文件，脚本 stdout 仅输出计数行，故统一拉回文件解析。
+    sample_sh = remote_tmp_path(base, ".adm_power_sample.sh")
+    push_script(ctx, serial, _SAMPLE, sample_sh)
+    run_script_checked(ctx, serial, sample_sh, [remote_out, str(interval_ms), "1"], timeout_ms=None, what="power_sample 脚本")
+    pull_local = _pull_sample_output(ctx, serial, remote_out, pull_local)
+    samples = _parse_samples(_read_local(pull_local))
     return {"samples": samples, "localPath": pull_local}
+
+
+def _pull_sample_output(ctx, serial, remote_out, pull_local):
+    if not pull_local:
+        fd, local = tempfile.mkstemp(prefix="adm_power_sample_", suffix=".txt")
+        os.close(fd)
+        os.unlink(local)
+        pull_local = local
+    res = ctx.transport.pull(serial, remote_out, pull_local, timeout_ms=None)
+    if res.exit_code != 0:
+        raise MCPError(
+            ErrorCode.DEVICE_GONE,
+            "采样输出拉取失败",
+            hint="检查设备可达性",
+            evidence={"remote": remote_out, "stderr": res.stderr[:256]},
+            level="L0",
+            actionable="retryable",
+        )
+    return pull_local
 
 
 def _parse_samples(text: str) -> List[Dict[str, Any]]:

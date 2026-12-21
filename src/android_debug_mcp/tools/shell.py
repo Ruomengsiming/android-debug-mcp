@@ -28,17 +28,15 @@ from ._common import (
     full_snapshot,
     policy_engine,
     read_only_snapshot,
+    remote_tmp_path,
+    run_script_checked,
     run_shell,
     stage_push_run,
 )
 
-# 设备侧助手脚本落盘位置（/tmp 两域均为 tmpfs，恒存在）。
-_BG_LAUNCH_REMOTE = "/tmp/.adm_bg_launch.sh"
-_BG_WRAP_REMOTE = "/tmp/.adm_bg_wrap.sh"
-_BG_STATUS_REMOTE = "/tmp/.adm_bg_status.sh"
-_BG_TAIL_REMOTE = "/tmp/.adm_bg_tail.sh"
-_BG_SIGNAL_REMOTE = "/tmp/.adm_bg_signal.sh"
-_SU_RUN_REMOTE = "/tmp/.adm_su_run.sh"
+# 设备侧助手脚本落盘位置由 `remote_tmp_path(base, "<name>")` 按域现算：system 态无 /tmp
+# （实测 MIX4 adb push 到 /tmp 落不了盘 → exit 127/空 stdout），recovery 态才有 /tmp。
+# 模块级常量写死 /tmp 是故障源头，故不保留常量。
 
 # 后台作业注册表：jobId → 设备侧落点（跨调用共享，随进程生命周期）。
 _JOBS: Dict[str, Dict[str, Any]] = {}
@@ -252,7 +250,7 @@ def _read_script(ctx: Any, serial: str, remote_path: str, *, tool: str = "shell"
         raise MCPError(
             ErrorCode.INVALID_ARG,
             f"脚本不存在或不可读: {remote_path}",
-            hint="脚本已 push；检查 remotePath 是否存在（F6：/tmp 是 tmpfs，reboot 即空）",
+            hint="脚本已 push；检查 remotePath 是否存在（F6：落盘目录 system 态为 /data/local/tmp、recovery 态为 /tmp（tmpfs，reboot 即空））",
             evidence={"remotePath": remote_path, "exitCode": res.exit_code, "stderr": res.stderr[:256]},
             level="L0",
             actionable="blocker",
@@ -273,13 +271,14 @@ def _push_helper(ctx: Any, serial: str, content: str, remote: str) -> None:
             pass
 
 
-def _run_script(ctx: Any, serial: str, remote_path: str, args: Optional[List[str]], as_: str, *, timeout_ms: Optional[int]) -> Any:
+def _run_script(ctx: Any, serial: str, remote_path: str, args: Optional[List[str]], as_: str, *, timeout_ms: Optional[int], base: Optional[Dict[str, Any]]) -> Any:
     """按 as_ 执行已落盘脚本（shell / su -c / magisk su -c）。"""
     if as_ == "shell":
-        return ctx.transport.run_remote_script(serial, remote_path, args, timeout_ms=timeout_ms)
-    _push_helper(ctx, serial, _SU_RUN, _SU_RUN_REMOTE)
+        return run_script_checked(ctx, serial, remote_path, args, timeout_ms=timeout_ms, what="shell_run 脚本")
+    su_run_remote = remote_tmp_path(base, ".adm_su_run.sh")
+    _push_helper(ctx, serial, _SU_RUN, su_run_remote)
     argv = [as_, remote_path, *[str(a) for a in (args or [])]]
-    return ctx.transport.run_remote_script(serial, _SU_RUN_REMOTE, argv, timeout_ms=timeout_ms)
+    return run_script_checked(ctx, serial, su_run_remote, argv, timeout_ms=timeout_ms, what="su 包装脚本")
 
 
 def shell_run(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
@@ -321,7 +320,7 @@ def shell_run(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
                 level="L1",
                 actionable="blocker",
             )
-        job_id, _output = _start_bg(ctx, serial, remote_path, args, output_file, as_)
+        job_id, _output = _start_bg(ctx, serial, remote_path, args, output_file, as_, base=base)
         if pull_local:
             try:
                 ctx.transport.pull(serial, output_file, pull_local, timeout_ms=None)
@@ -350,7 +349,7 @@ def shell_run(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         if decision.get("action") == "plan":
             return decision["payload"]
 
-    res = _run_script(ctx, serial, remote_path, args, as_, timeout_ms=timeout_ms)
+    res = _run_script(ctx, serial, remote_path, args, as_, timeout_ms=timeout_ms, base=base)
     polled_bytes = len(res.stdout.encode("utf-8", "replace"))
     if pull_local:
         try:
@@ -386,7 +385,7 @@ def shell_bg_start(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         if decision.get("action") == "plan":
             return decision["payload"]
 
-    job_id, output = _start_bg(ctx, serial, remote_path, args, output_file, as_)
+    job_id, output = _start_bg(ctx, serial, remote_path, args, output_file, as_, base=base)
     return {"jobId": job_id, "outputFile": output}
 
 
@@ -456,9 +455,12 @@ def shell_bg_logs(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
             actionable="blocker",
         )
     serial = job["serial"]
-    _push_helper(ctx, serial, _BG_TAIL, _BG_TAIL_REMOTE)
+    tail_remote = remote_tmp_path(job["base"], ".adm_bg_tail.sh")
+    _push_helper(ctx, serial, _BG_TAIL, tail_remote)
     tail_arg = str(tail) if tail is not None else "all"
-    res = ctx.transport.run_remote_script(serial, _BG_TAIL_REMOTE, [job["outputFile"], tail_arg], timeout_ms=None)
+    res = run_script_checked(
+        ctx, serial, tail_remote, [job["outputFile"], tail_arg], timeout_ms=None, what="后台日志 tail 脚本"
+    )
     status = _bg_status(ctx, serial, job)
     return {"jobId": job_id, "stdout": res.stdout, "bytes": status.get("bytes", 0)}
 
@@ -486,9 +488,11 @@ def shell_interrupt(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         )
         if decision.get("action") == "plan":
             return decision["payload"]
-    _push_helper(ctx, serial, _BG_SIGNAL, _BG_SIGNAL_REMOTE)
-    res = ctx.transport.run_remote_script(
-        serial, _BG_SIGNAL_REMOTE, [job["pidFile"], job["script"], signal], timeout_ms=None
+    signal_remote = remote_tmp_path(job["base"], ".adm_bg_signal.sh")
+    _push_helper(ctx, serial, _BG_SIGNAL, signal_remote)
+    res = run_script_checked(
+        ctx, serial, signal_remote, [job["pidFile"], job["script"], signal], timeout_ms=None,
+        what="后台作业中断信号脚本",
     )
     signaled = res.stdout.strip().endswith("signaled=1")
     return {"jobId": job_id, "signaled": signaled, "signal": signal}
@@ -497,8 +501,13 @@ def shell_interrupt(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
 # ---- 后台作业辅助 ----
 
 def start_bg_job(ctx: Any, serial: str, remote_path: str, args: List[str], output_file: str, as_: str = "shell") -> str:
-    """公共入口：启动设备侧后台作业，返回 jobId（供 logs/net 等复用）。"""
-    job_id, _output = _start_bg(ctx, serial, remote_path, args, output_file, as_)
+    """公共入口：启动设备侧后台作业，返回 jobId（供 logs/net 等复用）。
+
+    落盘目录需按域确定，而调用方（logs/net）未必持有状态快照，故在此取只读快照
+    （read_only_snapshot 仅 `adb devices -l`，不触发设备侧写探针）。
+    """
+    base = read_only_snapshot(ctx, serial)
+    job_id, _output = _start_bg(ctx, serial, remote_path, args, output_file, as_, base=base)
     return job_id
 
 
@@ -516,35 +525,30 @@ def job_status(ctx: Any, job_id: str) -> Dict[str, Any]:
     return _bg_status(ctx, job["serial"], job)
 
 
-def _start_bg(ctx: Any, serial: str, remote_path: str, args: List[str], output_file: str, as_: str) -> tuple:
-    execmod = ctx.exec
-    _push_helper(ctx, serial, _BG_WRAP, _BG_WRAP_REMOTE)
-    _push_helper(ctx, serial, _BG_STATUS, _BG_STATUS_REMOTE)
+def _start_bg(ctx: Any, serial: str, remote_path: str, args: List[str], output_file: str, as_: str, *, base: Optional[Dict[str, Any]]) -> tuple:
+    wrap_remote = remote_tmp_path(base, ".adm_bg_wrap.sh")
+    status_remote = remote_tmp_path(base, ".adm_bg_status.sh")
+    _push_helper(ctx, serial, _BG_WRAP, wrap_remote)
+    _push_helper(ctx, serial, _BG_STATUS, status_remote)
     # 后台作业目录与文件用 uuid 避免冲突（不写死路径）。
     token = uuid.uuid4().hex[:8]
     job_id = token
-    pid_file = "/tmp/.adm_bg_" + token + ".pid"
-    exit_file = "/tmp/.adm_bg_" + token + ".exit"
+    pid_file = remote_tmp_path(base, ".adm_bg_" + token + ".pid")
+    exit_file = remote_tmp_path(base, ".adm_bg_" + token + ".exit")
+    launch_remote = remote_tmp_path(base, ".adm_bg_launch.sh")
     _push_helper(
         ctx,
         serial,
-        _BG_LAUNCH.replace("%(wrap)s", _BG_WRAP_REMOTE),
-        _BG_LAUNCH_REMOTE,
+        _BG_LAUNCH.replace("%(wrap)s", wrap_remote),
+        launch_remote,
     )
-    res = ctx.transport.run_remote_script(
-        serial, _BG_LAUNCH_REMOTE, [remote_path, output_file, pid_file, exit_file], timeout_ms=None
+    run_script_checked(
+        ctx, serial, launch_remote, [remote_path, output_file, pid_file, exit_file],
+        timeout_ms=None, what="后台作业启动脚本",
     )
-    if res.exit_code != 0:
-        raise MCPError(
-            ErrorCode.BUSINESS_FAILURE,
-            f"后台作业启动失败（exit={res.exit_code}）",
-            hint="检查 remotePath 是否存在、outputFile 目录是否可写",
-            evidence={"exitCode": res.exit_code, "stderr": res.stderr[:256]},
-            level="L1",
-            actionable="retryable",
-        )
     _JOBS[job_id] = {
         "serial": serial,
+        "base": base,
         "script": remote_path,
         "outputFile": output_file,
         "pidFile": pid_file,
@@ -555,9 +559,11 @@ def _start_bg(ctx: Any, serial: str, remote_path: str, args: List[str], output_f
 
 
 def _bg_status(ctx: Any, serial: str, job: Dict[str, Any]) -> Dict[str, Any]:
-    _push_helper(ctx, serial, _BG_STATUS, _BG_STATUS_REMOTE)
-    res = ctx.transport.run_remote_script(
-        serial, _BG_STATUS_REMOTE, [job["pidFile"], job["outputFile"], job["exitFile"]], timeout_ms=None
+    status_remote = remote_tmp_path(job["base"], ".adm_bg_status.sh")
+    _push_helper(ctx, serial, _BG_STATUS, status_remote)
+    res = run_script_checked(
+        ctx, serial, status_remote, [job["pidFile"], job["outputFile"], job["exitFile"]],
+        timeout_ms=None, what="后台作业状态脚本",
     )
     out: Dict[str, Any] = {"alive": None, "exitCode": None, "bytes": 0}
     for line in res.stdout.splitlines():

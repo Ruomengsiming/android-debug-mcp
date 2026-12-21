@@ -32,6 +32,7 @@ from ._common import (
     arg_int,
     arg_str,
     policy_engine,
+    remote_tmp_path,
     require_mode_readonly,
     run_shell,
     stage_push_run,
@@ -228,9 +229,12 @@ def _swipe_steps(cfg: Any, duration_ms: int) -> int:
 
 # ---- 设备侧只读发现 ----
 
-def discover_display(ctx: Any, serial: str) -> Optional[Tuple[int, int]]:
-    """只读发现当前显示分辨率（`/sys/class/drm/*/modes`）；不可用 → None。"""
-    res = stage_push_run(ctx, serial, _MODES_SCRIPT, timeout_ms=None)
+def discover_display(ctx: Any, serial: str, base: Optional[Dict[str, Any]] = None) -> Optional[Tuple[int, int]]:
+    """只读发现当前显示分辨率（`/sys/class/drm/*/modes`）；不可用 → None。
+
+    `base` 为状态快照，供 stage_push_run 域感知落盘（recovery→/tmp）。
+    """
+    res = stage_push_run(ctx, serial, _MODES_SCRIPT, timeout_ms=None, base=base)
     return parse_display_modes(res.stdout)
 
 
@@ -293,7 +297,7 @@ def recovery_input(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     mode = base.get("mode")
 
     # 动态标定：显示分辨率 + 触摸轴范围（只读）。
-    display = discover_display(ctx, serial)
+    display = discover_display(ctx, serial, base)
     if display is None:
         raise MCPError(
             ErrorCode.UNSUPPORTED,
@@ -378,27 +382,12 @@ def recovery_input(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         )
 
     script = build_sendevent_script(touch["device"], device_points, sleep_s)
-    remote = "/tmp/.adm_input_" + uuid.uuid4().hex[:8] + ".sh"
+    remote = remote_tmp_path(base, ".adm_input_" + uuid.uuid4().hex[:8] + ".sh")
     cleanup_ok = False
     try:
-        res = stage_push_run(ctx, serial, script, timeout_ms=None, remote=remote)
+        res = stage_push_run(ctx, serial, script, timeout_ms=None, remote=remote, base=base)
     finally:
         cleanup_ok = _rm_remote_best_effort(ctx, serial, remote)
-    if res.exit_code != 0:
-        raise MCPError(
-            ErrorCode.BUSINESS_FAILURE,
-            f"触摸注入脚本执行失败（exit={res.exit_code}）",
-            hint="确认 recovery 侧 `sendevent` 存在且触摸设备节点在 root 下可写",
-            evidence={
-                "exitCode": res.exit_code,
-                "touchDevice": touch["device"],
-                "remote": remote,
-                "stdout": (res.stdout or "")[-256:],
-                "stderr": (res.stderr or "")[-256:],
-            },
-            level="L2",
-            actionable="blocker",
-        )
     return {
         "injected": True,
         "action": action,

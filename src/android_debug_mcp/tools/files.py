@@ -22,14 +22,12 @@ from ._common import (
     full_snapshot,
     policy_engine,
     read_only_snapshot,
+    remote_tmp_dir,
+    remote_tmp_path,
+    run_script_checked,
     state_mgr,
     stage_push_run,
 )
-
-_FILES_PREP_REMOTE = "/tmp/.adm_files_prep.sh"
-_FILES_LS_REMOTE = "/tmp/.adm_files_ls.sh"
-_FILES_STAT_REMOTE = "/tmp/.adm_files_stat.sh"
-_FILES_SUM_REMOTE = "/tmp/.adm_files_sum.sh"
 
 _FILES_PREP = """#!/system/bin/sh
 # files_prep.sh <op> <target> <mode>
@@ -45,10 +43,10 @@ fi
 """
 
 _FILES_LS = """#!/system/bin/sh
-# files_ls.sh <dir> <recursive 0|1>
+# files_ls.sh <dir> <recursive 0|1> <tmpdir>
 # 输出：name|path|size|mtime|mode
 dir="$1"; rec="$2"
-tmp="/tmp/.adm_ls_$$"
+tmp="$3/.adm_ls_$$"
 if [ "$rec" = "1" ]; then
   find "$dir" -maxdepth 4 -mindepth 1 -print 2>/dev/null > "$tmp"
 else
@@ -120,7 +118,7 @@ elif command -v toybox >/dev/null 2>&1; then
 fi
 if [ -z "$cmd" ]; then
   echo "tool_missing=1"
-  exit 1
+  exit 0
 fi
 $cmd "$p" 2>/dev/null
 """
@@ -280,8 +278,8 @@ def files_push(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         if state is not None:
             state.require_data_writable(snap, "files_push")
 
-    _push_helper(ctx, serial, _FILES_PREP, _FILES_PREP_REMOTE)
-    res = stage_push_run(ctx, serial, _FILES_PREP, ["mkdir", remote_path, mode], timeout_ms=None)
+    _push_helper(ctx, serial, _FILES_PREP, remote_tmp_path(base, ".adm_files_prep.sh"))
+    res = stage_push_run(ctx, serial, _FILES_PREP, ["mkdir", remote_path, mode], timeout_ms=None, base=base)
     if res.exit_code != 0:
         raise MCPError(
             ErrorCode.BUSINESS_FAILURE,
@@ -301,7 +299,7 @@ def files_push(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
             level="L0",
             actionable="blocker",
         )
-    res2 = stage_push_run(ctx, serial, _FILES_PREP, ["chmod", remote_path, mode], timeout_ms=None)
+    res2 = stage_push_run(ctx, serial, _FILES_PREP, ["chmod", remote_path, mode], timeout_ms=None, base=base)
     if res2.exit_code != 0:
         raise MCPError(
             ErrorCode.BUSINESS_FAILURE,
@@ -343,9 +341,12 @@ def files_ls(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         policy.check_path(remote_path)
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
-    _push_helper(ctx, serial, _FILES_LS, _FILES_LS_REMOTE)
-    res = ctx.transport.run_remote_script(
-        serial, _FILES_LS_REMOTE, [remote_path, "1" if recursive else "0"], timeout_ms=None
+    remote = remote_tmp_path(base, ".adm_files_ls.sh")
+    _push_helper(ctx, serial, _FILES_LS, remote)
+    res = run_script_checked(
+        ctx, serial, remote,
+        [remote_path, "1" if recursive else "0", remote_tmp_dir(base)],
+        timeout_ms=None, what="files_ls 采集脚本",
     )
     entries: List[Dict[str, Any]] = []
     for line in res.stdout.splitlines():
@@ -375,8 +376,9 @@ def files_stat(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         policy.check_path(remote_path)
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
-    _push_helper(ctx, serial, _FILES_STAT, _FILES_STAT_REMOTE)
-    res = ctx.transport.run_remote_script(serial, _FILES_STAT_REMOTE, [remote_path], timeout_ms=None)
+    remote = remote_tmp_path(base, ".adm_files_stat.sh")
+    _push_helper(ctx, serial, _FILES_STAT, remote)
+    res = run_script_checked(ctx, serial, remote, [remote_path], timeout_ms=None, what="files_stat 采集脚本")
     out: Dict[str, Any] = {
         "path": remote_path,
         "exists": False,
@@ -411,9 +413,12 @@ def files_checksum(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         policy.check_path(remote_path)
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
-    _push_helper(ctx, serial, _FILES_SUM, _FILES_SUM_REMOTE)
-    res = ctx.transport.run_remote_script(serial, _FILES_SUM_REMOTE, [remote_path, algo], timeout_ms=None)
-    if "tool_missing=1" in res.stdout or res.exit_code != 0:
+    remote = remote_tmp_path(base, ".adm_files_sum.sh")
+    _push_helper(ctx, serial, _FILES_SUM, remote)
+    res = run_script_checked(
+        ctx, serial, remote, [remote_path, algo], timeout_ms=None, what="files_checksum 脚本"
+    )
+    if "tool_missing=1" in res.stdout:
         raise MCPError(
             ErrorCode.TOOL_MISSING,
             f"本域无 {algo}sum，toybox 回落也缺",

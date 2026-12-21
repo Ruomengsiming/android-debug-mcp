@@ -15,6 +15,7 @@ from ._common import (
     SERIAL_ARG,
     arg_bool,
     arg_str,
+    command_output,
     read_only_snapshot,
     run_shell,
     host_tool,
@@ -216,6 +217,17 @@ def device_partitions(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         raise
     serial = base["serial"]
     res = run_shell(ctx, serial, "cat", "/proc/partitions")
+    if res.exit_code != 0:
+        # MIX4 实机：shell 被 SELinux 拒读 /proc/partitions（Permission denied）——
+        # 这是 Android 常见限制，不是「无分区」，必须给针对性指引而非通用可读性提示。
+        raise MCPError(
+            ErrorCode.BUSINESS_FAILURE,
+            f"读取 /proc/partitions 失败（exit={res.exit_code}）",
+            hint="SELinux 常禁 shell 读 /proc/partitions；可用 su 域（rootLevel=magisk）或 device_mounts 替代，fastboot 域用 getvar partition-type",
+            evidence={"exitCode": res.exit_code, "stderr": res.stderr[:256]},
+            level="L0",
+            actionable="blocker",
+        )
     slot_res = run_shell(ctx, serial, "getprop", "ro.boot.slot_suffix")
     slot = slot_res.stdout.strip()
     if slot not in _SLOT_VALUES:
@@ -233,6 +245,7 @@ def device_mounts(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
     res = run_shell(ctx, serial, "cat", "/proc/self/mountinfo")
+    _require_ok("device_mounts", "/proc/self/mountinfo", res)
     mounts = _parse_mountinfo(res.stdout)
     if point:
         target = point.rstrip("/")
@@ -270,6 +283,20 @@ def device_serial_check(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
 
 
 # ---- 解析器 ----
+
+def _require_ok(what: str, path: str, res: Any) -> None:
+    """设备侧只读命令失败 → 报错（不静默返回空）。空结果不等于「无数据」，失败即抛。"""
+    if getattr(res, "exit_code", 0) != 0:
+        raise MCPError(
+            ErrorCode.BUSINESS_FAILURE,
+            f"{what} 读取失败: {path}（exit {getattr(res, 'exit_code', '?')}）",
+            hint="检查设备可读性与 shell 权限；失败不是空数据",
+            evidence={"path": path, "exitCode": getattr(res, "exit_code", None),
+                      "stderr": (getattr(res, "stderr", "") or "")[:256]},
+            level="L0",
+            actionable="blocker",
+        )
+
 
 def _parse_getprop(text: str) -> Dict[str, str]:
     props: Dict[str, str] = {}
@@ -330,7 +357,7 @@ def _fastboot_partitions(ctx: Any) -> Dict[str, Any]:
     out: List[Dict[str, Any]] = []
     for name in _FASTBOOT_PARTITIONS:
         res = execmod.run_host([fb, "getvar", f"partition-type:{name}"], timeout_ms=15000)
-        value = res.stdout.strip()
+        value = command_output(res).strip()
         if value and not value.lower().startswith(("error", "warning", "not found")):
             out.append({"name": name, "size": 0, "slot": "unknown", "type": value})
     return {"partitions": out}

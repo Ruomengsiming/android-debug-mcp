@@ -306,13 +306,16 @@ def _canon_arch(value: Any) -> Optional[str]:
     return v or None
 
 
-def probe_present(ctx: Any, serial: str, remote_path: str) -> Dict[str, Any]:
+def probe_present(ctx: Any, serial: str, remote_path: str, base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """设备侧只读自检：探针文件是否存在、是否可执行、设备 uname -m。
 
-    走脚本落盘（stage→push→run，参数数组，绝不拼 shell 串）；仅 /tmp 临时脚本写，
-    不触碰 /data（对 L0 只读工具安全）。
+    走脚本落盘（stage→push→run，参数数组，绝不拼 shell 串）；临时脚本按域落盘
+    （recovery→/tmp，system→/data/local/tmp，见 _common.remote_tmp_dir），不触碰 /data 根
+    （对 L0 只读工具安全）。`base` 缺省时用只读快照（`adb devices -l`）现取域。
     """
-    res = stage_push_run(ctx, serial, _PRESENT_SCRIPT, [remote_path], timeout_ms=None)
+    if base is None:
+        base = read_only_snapshot(ctx, serial)
+    res = stage_push_run(ctx, serial, _PRESENT_SCRIPT, [remote_path], timeout_ms=None, base=base)
     out: Dict[str, Any] = {"exists": False, "exec": False, "uname_m": ""}
     for line in res.stdout.splitlines():
         line = line.strip()
@@ -449,7 +452,7 @@ def probe_status(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     if remote_path is None:
         remote_path = default_remote_binary(ctx)
     local = _elf_arch(probe_binary_path(ctx))
-    device = probe_present(ctx, serial, remote_path)
+    device = probe_present(ctx, serial, remote_path, base=base)
     arch_match: Optional[bool] = None
     host_arch = _canon_arch(local.get("arch"))
     dev_arch = _canon_arch(device.get("uname_m"))

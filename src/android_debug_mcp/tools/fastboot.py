@@ -39,6 +39,7 @@ from ._common import (
     arg_bool,
     arg_int,
     arg_str,
+    command_output,
     fastboot_snapshot,
     full_snapshot,
     host_tool,
@@ -168,15 +169,14 @@ def register(registry: ToolRegistry) -> None:
         Tool(
             name="recovery_screenshot",
             description=(
-                "查看当前画面（L0 只读）：system 域走 screencap；recovery 域走 DRM 探针通道"
-                "（drmscreen64 读回 scanout 帧 → PNG）。**unverified**。"
+                "查看当前画面（L0 只读，recovery 域）：DRM 探针通道读回 scanout 帧 → PNG。"
+                "system 域请用 logs_screenshot。**unverified**。"
             ),
             input_schema={
                 "type": "object",
                 "properties": {
                     "pullLocal": {"type": "string", "description": "PNG 本地保存路径，缺省自动生成"},
                     "maxWidth": {"type": "integer", "description": "等比缩放到最大宽（recovery 探针通道）"},
-                    "display": {"type": "integer", "description": "screencap display ID（缺省=默认显示器，system 域）"},
                     "serial": SERIAL_ARG,
                 },
                 "additionalProperties": False,
@@ -188,15 +188,29 @@ def register(registry: ToolRegistry) -> None:
     )
 
 
-def fastboot_devices(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
-    fb = host_tool(ctx, "fastboot_path")
+def _fastboot_list_devices(ctx: Any, fb: str) -> List[Dict[str, Any]]:
+    """`fastboot devices` 列表；失败即报错（不静默返回空表，否则上层误判「无设备」）。"""
     res = ctx.exec.run_host([fb, "devices"], timeout_ms=15000)
-    devices: List[Dict[str, Any]] = []
+    if res.exit_code != 0:
+        raise MCPError(
+            ErrorCode.BUSINESS_FAILURE,
+            f"fastboot devices 失败（exit={res.exit_code}）",
+            hint="检查 fastboot 工具与 USB 连接；空表不等于无设备",
+            evidence={"exitCode": res.exit_code, "stderr": res.stderr[:256]},
+            level="L0",
+            actionable="blocker",
+        )
+    listed: List[Dict[str, Any]] = []
     for line in res.stdout.splitlines():
         parts = line.split()
         if len(parts) >= 2:
-            devices.append({"serial": parts[0], "state": parts[1]})
-    return {"devices": devices}
+            listed.append({"serial": parts[0], "state": parts[1]})
+    return listed
+
+
+def fastboot_devices(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
+    fb = host_tool(ctx, "fastboot_path")
+    return {"devices": _fastboot_list_devices(ctx, fb)}
 
 
 def fastboot_getvar(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
@@ -211,16 +225,46 @@ def fastboot_getvar(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
             actionable="blocker",
         )
     fb = host_tool(ctx, "fastboot_path")
-    argv = [fb]
     serial = arg_str(params, "serial")
+    # 先确认设备在场：否则 `fastboot getvar` 会阻塞到超时（表现为 SHELL_TIMEOUT，
+    # 让上层误判「命令慢」）。无设备 → DEVICE_GONE 快失败。
+    listed = _fastboot_list_devices(ctx, fb)
+    if serial:
+        if not any(d["serial"] == serial for d in listed):
+            raise MCPError(
+                ErrorCode.DEVICE_GONE,
+                f"指定的序列号 {serial} 不在 fastboot 设备列表",
+                hint="先 fastboot_devices 查看；确认设备已进 fastboot/bootloader 态",
+                evidence={"serial": serial, "seen": [d["serial"] for d in listed]},
+                level="L0",
+                actionable="retryable",
+            )
+    elif not listed:
+        raise MCPError(
+            ErrorCode.DEVICE_GONE,
+            "fastboot 设备不可达（fastboot devices 无设备）",
+            hint="确认设备已进 fastboot/bootloader 态且 USB 正常；先 fastboot_devices 查看",
+            evidence={"seen": []},
+            level="L0",
+            actionable="retryable",
+        )
+    argv = [fb]
     if serial:
         argv += ["-s", serial]
     argv += ["getvar", var]
     res = ctx.exec.run_host(argv, timeout_ms=15000)
-    value = res.stdout.strip()
-    if ":" in value:
-        value = value.split(":", 1)[-1].strip()
-    return {"var": var, "value": value}
+    if res.exit_code != 0:
+        # 预检后设备离开 fastboot（USB 断连/自动重启）会非零退出且 stdout 为空；
+        # 不校验退出码会静默返回 value:""——比报错更误导（本项目「绝不静默空返回」原则）。
+        raise MCPError(
+            ErrorCode.BUSINESS_FAILURE,
+            f"fastboot getvar {var} 失败（exit={res.exit_code}）",
+            hint="设备可能在预检后离开 fastboot 态；先 fastboot_devices 确认，并显式传 serial 指定目标",
+            evidence={"var": var, "exitCode": res.exit_code, "stderr": (res.stderr or "")[:256]},
+            level="L0",
+            actionable="retryable",
+        )
+    return {"var": var, "value": _parse_getvar(command_output(res))}
 
 
 def fastboot_flash(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
@@ -274,6 +318,7 @@ def fastboot_flash(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     else:
         argv.append(partition)
     argv.append(image)
+    # 刷写是长操作：timeout_ms=None = 显式不设超时（exec.run_host 语义），非默认值。
     res = ctx.exec.run_host(argv, timeout_ms=None)
     if res.exit_code != 0:
         raise MCPError(
@@ -318,7 +363,7 @@ def fastboot_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     argv = [fb, "reboot"]
     if target != "system":
         argv.append(target)
-    res = ctx.exec.run_host(argv, timeout_ms=None)
+    res = ctx.exec.run_host(argv, timeout_ms=15000)
     if res.exit_code != 0:
         raise MCPError(
             ErrorCode.BUSINESS_FAILURE,
@@ -350,7 +395,7 @@ def fastboot_set_active(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         if decision.get("action") == "plan":
             return decision["payload"]
     fb = host_tool(ctx, "fastboot_path")
-    res = ctx.exec.run_host([fb, "set_active", slot], timeout_ms=None)
+    res = ctx.exec.run_host([fb, "set_active", slot], timeout_ms=15000)
     if res.exit_code != 0:
         raise MCPError(
             ErrorCode.BUSINESS_FAILURE,
@@ -445,18 +490,16 @@ def recovery_sideload(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
 
 
 def recovery_screenshot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
-    """按设备当前 mode 分派：system→screencap；recovery→按配置选截图通道；其余→WRONG_MODE.
+    """recovery 域专用截图（L0 只读）：按 `recovery.capture.mode` 配置选通道。
 
-    用户原始诉求：系统域与第三方 recovery 域都要能看当前屏幕。本工具为 L0 只读：
-    - system 域直接 `screencap`（与 logs_screenshot 同构）。
-    - recovery 域按 `recovery.capture.mode` 配置选通道（`auto`=探测后择优、`skyward_capture`=强制
-      内置子命令、`drm_probe`=强制探针）；`skyward_capture` 复用设备侧 recovery 二进制内置的
-      帧缓冲截图子命令（raw RGBA→PNG），`drm_probe` 复用 probe.capture_drm_frame（探针须已由
-      probe_push 就位，否则 TOOL_MISSING）。绝不假装成功。
+    - 仅 recovery 域；system 域请用 logs_screenshot（screencap），本工具不接管（职责单一）。
+    - `auto`=探测后择优、`skyward_capture`=强制内置子命令、`drm_probe`=强制探针；
+      `skyward_capture` 复用设备侧 recovery 二进制内置的帧缓冲截图子命令（raw RGBA→PNG），
+      `drm_probe` 复用 probe.capture_drm_frame（探针须已由 probe_push 就位，否则 TOOL_MISSING）。
+      绝不假装成功。
     """
     pull_local = arg_str(params, "pullLocal")
     max_width = arg_int(params, "maxWidth", default=None)
-    display = arg_int(params, "display", default=None)
 
     try:
         base = read_only_snapshot(ctx, arg_str(params, "serial"))
@@ -475,18 +518,16 @@ def recovery_screenshot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
 
     serial = base["serial"]
     mode = base.get("mode")
-    if mode == "system":
-        return _screencap_screenshot(ctx, serial, pull_local, display)
-    if mode == "recovery":
-        return _recovery_domain_screenshot(ctx, serial, pull_local, max_width)
-    raise MCPError(
-        ErrorCode.WRONG_MODE,
-        f"recovery_screenshot 需域 ∈ {{system, recovery}}，当前 mode={mode}",
-        hint="确认设备 adb 状态；fastboot/edl/offline 域不支持本工具",
-        evidence={"tool": "recovery_screenshot", "mode": mode, "allowed": ["system", "recovery"]},
-        level="L0",
-        actionable="retryable",
-    )
+    if mode != "recovery":
+        raise MCPError(
+            ErrorCode.WRONG_MODE,
+            f"recovery_screenshot 需域 ∈ {{recovery}}，当前 mode={mode}",
+            hint="system 域请用 logs_screenshot（screencap）；recovery 域才用本工具（DRM 探针读回）",
+            evidence={"tool": "recovery_screenshot", "mode": mode, "allowed": ["recovery"]},
+            level="L0",
+            actionable="retryable",
+        )
+    return _recovery_domain_screenshot(ctx, serial, pull_local, max_width)
 
 
 def _recovery_domain_screenshot(ctx: Any, serial: str, pull_local: Optional[str],
@@ -527,53 +568,6 @@ def _recovery_domain_screenshot(ctx: Any, serial: str, pull_local: Optional[str]
         )
     # mode=auto 且检测不可用 → 回退 drmscreen64 探针通道。
     return _probe_screenshot(ctx, serial, pull_local, max_width)
-
-
-def _screencap_screenshot(ctx: Any, serial: str, pull_local: Optional[str], display: Optional[int]) -> Dict[str, Any]:
-    """system 域：标准 screencap（参数数组，绝不拼 shell 串）。
-
-    某些 Android 版本的 screencap 用逻辑显示 ID（非物理序号），`-d 0` 反而非法；
-    因此 display 缺省（None）时不传 `-d`（= 默认显示器），显式指定才传。
-    """
-    remote_png = "/tmp/.adm_rec_shot.png"
-    argv = ["-s", serial, "shell", "screencap"]
-    if display is not None:
-        argv += ["-d", str(display)]
-    argv.append(remote_png)
-    res = ctx.transport.run_adb(argv, timeout_ms=None)
-    if res.exit_code != 0:
-        raise MCPError(
-            ErrorCode.WRONG_MODE,
-            f"screencap 失败（exit={res.exit_code}）",
-            hint="recovery 可能无 screencap；仅系统域",
-            evidence={"exitCode": res.exit_code, "stderr": res.stderr[:256]},
-            level="L0",
-            actionable="retryable",
-        )
-    if not pull_local:
-        fd, local = tempfile.mkstemp(prefix="adm_rec_shot_", suffix=".png")
-        os.close(fd)
-        os.unlink(local)
-        pull_local = local
-    res_pull = ctx.transport.pull(serial, remote_png, pull_local, timeout_ms=None)
-    if res_pull.exit_code != 0:
-        raise MCPError(
-            ErrorCode.DEVICE_GONE,
-            "截图拉取失败",
-            hint="检查设备可达性",
-            evidence={"remote": remote_png, "stderr": res_pull.stderr[:256]},
-            level="L0",
-            actionable="retryable",
-        )
-    width, height = _png_size(pull_local)
-    return {
-        "localPath": pull_local,
-        "bytes": os.path.getsize(pull_local),
-        "width": width,
-        "height": height,
-        "channel": "screencap",
-        "verified": False,
-    }
 
 
 def _probe_screenshot(ctx: Any, serial: str, pull_local: Optional[str], max_width: Optional[int]) -> Dict[str, Any]:
@@ -843,6 +837,20 @@ def _var_allowed(var: str) -> bool:
     return var.startswith("partition-type:") or var.startswith("has-slot:")
 
 
+def _parse_getvar(raw: str) -> str:
+    """解析 `fastboot getvar` 输出的取值行。
+
+    输出为 `<variable>: <value>`，随后跟 `Finished. Total time: ...` 汇总行，
+    故只取第一非空行。var 名本身可含冒号（白名单 partition-type:* / has-slot:*），
+    故按 `": "`（冒号+空格）切分，不能按第一个冒号（MIX4 实机输出验证）。
+    """
+    line = next((ln for ln in (raw or "").splitlines() if ln.strip()), "")
+    idx = line.find(": ")
+    if idx != -1:
+        return line[idx + 2:].strip()
+    return line.split(":", 1)[-1].strip() if ":" in line else line.strip()
+
+
 def _validate_boot_image(path: str) -> None:
     """§11.4：boot 镜像 AVB 校验（页脚偏移 +12/+20/+28，大端 u64），通过否则绝不刷。"""
     with open(path, "rb") as handle:
@@ -954,14 +962,3 @@ def _read_tail(path: str) -> str:
     except OSError:
         return ""
 
-
-def _png_size(path: str) -> tuple:
-    """读 PNG 尺寸（IHDR width/height），非 PNG 或不可读返回 (None, None)。"""
-    try:
-        with open(path, "rb") as handle:
-            head = handle.read(24)
-        if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n":
-            return struct.unpack(">II", head[16:24])
-    except OSError:
-        pass
-    return None, None
