@@ -47,6 +47,7 @@ from ..edl_transport import (
 )
 from ..errors import ErrorCode, MCPError
 from ..registry import Tool, ToolRegistry
+from ._backup import clear_writes
 from ._common import ANNOT_READ, ANNOT_WRITE, SERIAL_ARG, arg_bool, arg_list, arg_str, policy_engine
 
 _NEEDS_FIREHOSE_HINT = "先 edl_upload_firehose（L4，硬开关 + 物理授权 + confirmToken），再重试"
@@ -578,6 +579,8 @@ def edl_backup_full(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         result_parts.append({"name": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
         total += len(data)
     session.backup_done = True
+    # 整闪存备份覆盖全部分区：清空写后作废标记，使 fastboot 域 is_backed_up 也认可。
+    clear_writes(ctx)
     return {"localPath": local_path, "partitions": result_parts, "totalBytes": total}
 
 

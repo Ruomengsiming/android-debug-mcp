@@ -136,6 +136,20 @@ def push_script(adb_path: str, serial: str, local_path: str, remote_path: str, *
                     timeout_ms=timeout_ms)
 
 
+# adb shell 会把 shell 之后的参数拼成一条命令行交给**设备 shell**解析，含 shell 元字符的
+# arg 会被设备 shell 解释（实测 filter="a|b" 被拆成管道执行）。对这类 arg 做单引号包裹，
+# 设备 shell 解析后脚本仍收到字面量。不含元字符的 arg 原样透传；空串原样保留，以维持既有
+# 「adb 丢弃空参数」语义（脚本侧用 "-" 哨兵防错位）。
+_DEVICE_SHELL_META = frozenset("|&;<>()$`\\\"'!\n\r\t ")
+
+
+def _device_shell_quote(value: str) -> str:
+    """按设备 shell 语义包裹一个 argv 元素（宿主侧仍不经 shell 解析）。"""
+    if not value or not any(c in _DEVICE_SHELL_META for c in value):
+        return value
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
 def run_remote_script(
     adb_path: str,
     serial: str,
@@ -151,7 +165,7 @@ def run_remote_script(
     从签名上杜绝把用户输入拼进 shell。
     """
     argv = [adb_path, "-s", serial, "shell", "sh", str(remote_path)]
-    argv += [str(a) for a in (args or [])]
+    argv += [_device_shell_quote(str(a)) for a in (args or [])]
     runner = runner or run_host
     return runner(argv, timeout_ms=timeout_ms)
 

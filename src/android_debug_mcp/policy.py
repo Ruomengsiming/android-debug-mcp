@@ -305,10 +305,13 @@ class PolicyEngine:
         L1 非敏感分区（L2 其余白名单分区）不要求备份。
         """
         if level in ("L1", "L3", "L4") and not backup_done:
+            note = "（L1 敏感分区前置备份，SPEC 行）" if level == "L1" else "（L3/L4 红线强制）"
             raise MCPError(
                 ErrorCode.BACKUP_REQUIRED,
-                f"写 {target} 前需整分区备份（L3/L4 强制）",
-                hint="先 edl_backup_full / 分区备份，再重试；actionable=needs_backup",
+                f"写 {target} 前需整分区备份{note}",
+                hint="先做备份再重试。可行路径（新机型 fastboot 态通常禁止读分区，仅两条）："
+                     "①系统态 adb root 或三方 recovery 下 fastboot_backup_partition；"
+                     "②EDL 域 edl_backup_full。也可在 fastboot_flash 传 backupPath+backupSha256 声明已备份",
                 evidence={"target": str(target), "level": level},
                 level=level,
                 actionable="needs_backup",
@@ -491,10 +494,13 @@ class PolicyEngine:
         backup_done: bool = False,
         second_confirm: bool = False,
         partition: Optional[str] = None,
+        require_token: bool = False,
     ) -> Dict[str, Any]:
         """闸三分级审批。返回 {"action":"execute"} 或 {"action":"plan","payload":...}；
         不满足时抛 MCPError（CONFIRMATION_REQUIRED / NOT_AUTHORIZED / BACKUP_REQUIRED /
-        LEVEL_UPGRADE_REQUIRED / STATE_UNKNOWN / NOT_AUTHORIZED）。"""
+        LEVEL_UPGRADE_REQUIRED / STATE_UNKNOWN / NOT_AUTHORIZED）。
+        ``require_token``：L1 敏感分区写也走闸三确认令牌（默认 False=立即执行，用于重启类）。
+        """
         level = self.effective_level(level, partition=partition)
         if level == "L0":
             return {"action": "execute", "level": "L0"}
@@ -511,6 +517,8 @@ class PolicyEngine:
                 str(partition), self.policy(_SENSITIVE_PARTITION_KEY)
             ):
                 self.check_backup_required(partition, "L1", backup_done=backup_done)
+            if require_token:
+                return self._gate_l2(tool, plan, dry_run, confirm_token, level=level)
             return {"action": "execute", "level": "L1"}
         if level == "L2":
             return self._gate_l2(tool, plan, dry_run, confirm_token)
@@ -526,33 +534,35 @@ class PolicyEngine:
             actionable="blocker",
         )
 
-    def _gate_l2(self, tool: str, plan: Any, dry_run: bool, confirm_token: Optional[str]) -> Dict[str, Any]:
-        # L2：dry-run 回显 + 确认令牌。dry_run 默认 true。
+    def _gate_l2(
+        self, tool: str, plan: Any, dry_run: bool, confirm_token: Optional[str], *, level: str = "L2"
+    ) -> Dict[str, Any]:
+        # L2：dry-run 回显 + 确认令牌。dry_run 默认 true。level 覆盖用于 L1 敏感分区写的令牌门。
         if dry_run:
             token = self.issue_token(tool, plan)
             return {
                 "action": "plan",
-                "level": "L2",
+                "level": level,
                 "payload": {
                     "executed": False,
                     "confirm_required": True,
                     "would_run": plan,
                     "confirmToken": token,
-                    "level": "L2",
+                    "level": level,
                     "actionable": "needs_confirm",
                 },
             }
         if not confirm_token:
             raise MCPError(
                 ErrorCode.CONFIRMATION_REQUIRED,
-                "L2 写操作需显式确认（dry_run=false 且无令牌）",
+                "写操作需显式确认（dry_run=false 且无令牌）",
                 hint="先 dry-run 看计划，再显式确认；确认令牌 TTL≤60s 一次性",
                 evidence={"tool": tool, "would_run": plan},
-                level="L2",
+                level=level,
                 actionable="needs_confirm",
             )
         self.consume_token(confirm_token, tool, plan)
-        return {"action": "execute", "level": "L2"}
+        return {"action": "execute", "level": level}
 
     def _gate_l3(
         self,

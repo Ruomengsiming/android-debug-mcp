@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional
 
 from ..errors import ErrorCode, MCPError
 from ..registry import Tool, ToolRegistry
+from ._backup import is_backed_up, mark_backup, mark_write
 from ._common import (
     ANNOT_READ,
     ANNOT_WRITE,
@@ -69,7 +70,7 @@ def register(registry: ToolRegistry) -> None:
     registry.register(
         Tool(
             name="fastboot_getvar",
-            description="fastboot getvar <var>（var 白名单：current-slot / slot-count / partition-type:* / has-slot:* / product / version）。",
+            description="fastboot getvar <var>（var 白名单：current-slot / slot-count / partition-type:* / partition-size:* / has-slot:* / product / version）。",
             input_schema={
                 "type": "object",
                 "required": ["var"],
@@ -84,7 +85,8 @@ def register(registry: ToolRegistry) -> None:
     registry.register(
         Tool(
             name="fastboot_flash",
-            description="刷写白名单分区。写操作 → 闸三；默认禁止引导链（L4）；boot 镜像 §11.4 校验通过否则绝不刷。",
+            description="刷写白名单分区。写操作 → 闸三（L1 敏感分区 boot/system/recovery 需前置备份 + 确认令牌）；"
+                        "默认禁止引导链（L4）；boot 镜像 §11.4 校验通过否则绝不刷。",
             input_schema={
                 "type": "object",
                 "required": ["partition", "image"],
@@ -92,6 +94,9 @@ def register(registry: ToolRegistry) -> None:
                     "partition": {"type": "string", "description": "白名单分区"},
                     "image": {"type": "string", "description": "本地镜像，校验存在"},
                     "slot": {"type": "string", "enum": list(_SLOT_VALUES)},
+                    "backupPath": {"type": "string", "description": "该分区当前内容的分区级备份（本地文件）；"
+                                                              "与 backupSha256 成对，校验通过即视为已备份"},
+                    "backupSha256": {"type": "string", "description": "backupPath 的 sha256，与文件实际哈希一致才放行"},
                     "confirmToken": {"type": "string", "description": "确认令牌"},
                     "serial": SERIAL_ARG,
                 },
@@ -100,6 +105,27 @@ def register(registry: ToolRegistry) -> None:
             annotations=dict(ANNOT_WRITE),
             risk_level="L2",
             handler=fastboot_flash,
+        )
+    )
+    registry.register(
+        Tool(
+            name="fastboot_backup_partition",
+            description="分区级备份（§8 闸三前置）。新机型设计限制：fastboot 态禁止读/备份分区，"
+                        "仅支持系统态 adb root 或三方 recovery 下拉取 /dev/block/by-name/<partition>；"
+                        "fastboot 态显式 UNSUPPORTED。成功后登记会话级备份，供 fastboot_flash 过闸。",
+            input_schema={
+                "type": "object",
+                "required": ["partition", "localPath"],
+                "properties": {
+                    "partition": {"type": "string", "description": "分区名（by-name/<partition>，活动槽）"},
+                    "localPath": {"type": "string", "description": "本机保存路径（整分区原始镜像）"},
+                    "serial": SERIAL_ARG,
+                },
+                "additionalProperties": False,
+            },
+            annotations=dict(ANNOT_READ),
+            risk_level="L0",
+            handler=fastboot_backup_partition,
         )
     )
     registry.register(
@@ -219,7 +245,7 @@ def fastboot_getvar(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         raise MCPError(
             ErrorCode.INVALID_ARG,
             f"var 不在白名单: {var}",
-            hint="白名单：current-slot / slot-count / partition-type:* / has-slot:* / product / version",
+            hint="白名单：current-slot / slot-count / partition-type:* / partition-size:* / has-slot:* / product / version",
             evidence={"var": var},
             level="L0",
             actionable="blocker",
@@ -267,11 +293,91 @@ def fastboot_getvar(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     return {"var": var, "value": _parse_getvar(command_output(res))}
 
 
+def _partition_size(ctx: Any, serial: str, partition_name: str) -> Optional[int]:
+    """`fastboot getvar partition-size:<p>` 尽力查分区字节数；查不到/不支持 → None（不抛出）。
+
+    新机型 fastboot 态可能不允许读分区属性 → 返回 None，由调用方如实记为 sizeCheck=skipped。
+    """
+    try:
+        fb = host_tool(ctx, "fastboot_path")
+        argv = [fb]
+        if serial:
+            argv += ["-s", serial]
+        argv += ["getvar", f"partition-size:{partition_name}"]
+        res = ctx.exec.run_host(argv, timeout_ms=15000)
+        if res.exit_code != 0:
+            return None
+        val = _parse_getvar(command_output(res))
+        return int(val) if val.isdigit() else None
+    except Exception:
+        return None
+
+
+def _validate_backup_input(
+    ctx: Any, serial: str, partition: str, slot: Optional[str],
+    backup_path: Optional[str], backup_sha256: Optional[str],
+) -> Dict[str, Any]:
+    """B 方案：调用方声明「已有该分区当前内容备份」→ 本地校验通过才放行（并登记）。
+
+    - backupPath / backupSha256 必须成对；
+    - backupPath 必须为本机可读文件；
+    - sha256(backupPath) 必须等于 backupSha256（**硬校验**）；
+    - 分区实际大小尽力查（fastboot getvar partition-size:<p>）：取得到 → 文件大小必须一致；
+      取不到 → sizeCheck=skipped（如实记录，绝不冒充成功）。
+    """
+    if not backup_path or not backup_sha256:
+        raise MCPError(
+            ErrorCode.INVALID_ARG,
+            "backupPath 与 backupSha256 必须成对提供",
+            hint="两者都要传；或两者省略走会话级备份登记（fastboot_backup_partition / edl_backup_full）",
+            level="L0",
+            actionable="blocker",
+        )
+    if not os.path.isfile(backup_path):
+        raise MCPError(
+            ErrorCode.INVALID_ARG,
+            f"备份文件不存在: {backup_path}",
+            hint="检查 backupPath 为本机可读文件",
+            evidence={"backupPath": backup_path},
+            level="L0",
+            actionable="blocker",
+        )
+    actual_sha = _sha256_file(backup_path)
+    if actual_sha.lower() != str(backup_sha256).lower():
+        raise MCPError(
+            ErrorCode.INVALID_ARG,
+            "备份 sha256 不匹配（备份文件不是该分区当前内容）",
+            hint="重新做备份并传其真实 sha256；禁止用任意文件冒充已备份",
+            evidence={"expected": backup_sha256, "actual": actual_sha},
+            level="L0",
+            actionable="blocker",
+        )
+    size = os.path.getsize(backup_path)
+    meta: Dict[str, Any] = {"sha256": actual_sha, "size": size, "source": backup_path, "mode": "external"}
+    part_size = _partition_size(ctx, serial, partition + (slot or ""))
+    if part_size is not None:
+        if size != part_size:
+            raise MCPError(
+                ErrorCode.INVALID_ARG,
+                f"备份大小 {size} 与分区 {partition}{slot or ''} 实际大小 {part_size} 不符",
+                hint=f"需该分区整分区原始镜像（大小 {part_size} 字节）",
+                evidence={"backupSize": size, "partitionSize": part_size, "partition": partition + (slot or "")},
+                level="L0",
+                actionable="blocker",
+            )
+        meta["partitionSize"] = part_size
+    else:
+        meta["sizeCheck"] = "skipped"
+    return meta
+
+
 def fastboot_flash(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     partition = arg_str(params, "partition", required=True)
     image = arg_str(params, "image", required=True)
     slot = arg_str(params, "slot", choices=list(_SLOT_VALUES))
     confirm_token = arg_str(params, "confirmToken")
+    backup_path = arg_str(params, "backupPath")
+    backup_sha256 = arg_str(params, "backupSha256")
 
     if not os.path.isfile(image):
         raise MCPError(
@@ -293,11 +399,23 @@ def fastboot_flash(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     # fastboot 态 adb 不可见（§5.2 交叉验证）→ 必须经 fastboot devices 解析目标，不可走 adb 快照。
     base = fastboot_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
+
+    # §8 闸三前置：敏感分区（boot/system/recovery）写前必须「该分区当前内容」的备份。
+    # ① 显式 backupPath+backupSha256：本地校验（sha256 硬 + 分区大小尽力查），通过即登记；
+    # ② 否则查会话级登记（含 EDL 整闪存备份）。
+    if backup_path or backup_sha256:
+        backup_meta = _validate_backup_input(ctx, serial, partition, slot, backup_path, backup_sha256)
+        mark_backup(ctx, serial, partition, **backup_meta)
+        backup_ok = True
+    else:
+        backup_ok = is_backed_up(ctx, serial, partition)
+
     plan = {
         "tool": "fastboot_flash", "partition": partition, "image": image, "slot": slot,
         "state": {"serial": serial, "mode": base.get("mode")},
     }
     if policy is not None:
+        # 敏感分区（L1）写走闸三令牌（require_token），非敏感（L2）/引导链（L4）维持原分级。
         decision = policy.enforce(
             level,
             tool="fastboot_flash",
@@ -305,8 +423,9 @@ def fastboot_flash(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
             dry_run=confirm_token is None,
             confirm_token=confirm_token,
             snapshot=base,
-            backup_done=False,
+            backup_done=backup_ok,
             partition=partition,
+            require_token=level == "L1",
         )
         if decision.get("action") == "plan":
             return decision["payload"]
@@ -329,7 +448,74 @@ def fastboot_flash(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
             level=level,
             actionable="retryable",
         )
+    mark_write(ctx, serial, partition)
     return {"partition": partition, "slot": slot, "image": image, "sha256": _sha256_file(image), "size": os.path.getsize(image)}
+
+
+def _device_in_fastboot(ctx: Any, serial: Optional[str]) -> bool:
+    """探测目标是否在 fastboot 设备列表（adb 枚举不到时用于区分「fastboot 态」与「设备缺失」）。"""
+    try:
+        fb = host_tool(ctx, "fastboot_path")
+        res = ctx.exec.run_host([fb, "devices"], timeout_ms=15000)
+        listed = [ln.split()[0] for ln in (res.stdout or "").splitlines() if len(ln.split()) >= 2]
+    except Exception:
+        return False
+    if serial:
+        return serial in listed
+    return bool(listed)
+
+
+def fastboot_backup_partition(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
+    """分区级备份（§8 闸三前置）。
+
+    新机型设计限制：fastboot 模式**禁止**读/备份分区，只能：
+    - 系统态 + `adb root`（`adb pull /dev/block/by-name/<partition>`）；
+    - 三方 recovery（adbd 默认 root，可直接拉）。
+    fastboot 态显式返回 UNSUPPORTED + 两条可行路径，绝不含糊报错。
+    成功后登记到会话级备份 registry，供 fastboot_flash 过闸。
+    """
+    partition = arg_str(params, "partition", required=True)
+    local_path = arg_str(params, "localPath", required=True)
+    serial_arg = arg_str(params, "serial")
+
+    try:
+        base = read_only_snapshot(ctx, serial_arg)
+    except MCPError as exc:
+        if exc.code == ErrorCode.DEVICE_GONE and _device_in_fastboot(ctx, serial_arg):
+            raise MCPError(
+                ErrorCode.UNSUPPORTED,
+                "fastboot 态不支持读/备份分区（新机型设计限制）",
+                hint="切到系统态 adb root，或进三方 recovery，再走本工具；或走 EDL 域 edl_backup_full",
+                evidence={"mode": "fastboot", "partition": partition},
+                level="L0",
+                actionable="retryable",
+            )
+        raise
+
+    mode = base.get("mode")
+    serial = base["serial"]
+    if mode == "system":
+        # 系统态读 /dev/block/by-name/* 需 root（非 root → NO_ROOT，明确提示而非静默空拉）。
+        snap = full_snapshot(ctx, for_write=True, serial=serial)
+        state = state_mgr(ctx)
+        if state is not None:
+            state.require_root(snap, "fastboot_backup_partition")
+
+    remote = f"/dev/block/by-name/{partition}"
+    res = ctx.transport.pull(serial, remote, local_path, timeout_ms=None)
+    if res.exit_code != 0:
+        raise MCPError(
+            ErrorCode.DEVICE_GONE,
+            f"拉取分区失败: {partition}",
+            hint="检查域与权限：system 需 adb root；recovery 通常可直接读",
+            evidence={"remotePath": remote, "localPath": local_path, "stderr": (res.stderr or "")[:256]},
+            level="L0",
+            actionable="retryable",
+        )
+    sha = _sha256_file(local_path)
+    size = os.path.getsize(local_path)
+    mark_backup(ctx, serial, partition, sha256=sha, size=size, source=local_path, mode="block_pull")
+    return {"partition": partition, "localPath": local_path, "sha256": sha, "size": size, "mode": mode}
 
 
 def fastboot_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
@@ -834,7 +1020,11 @@ def _skyward_screenshot(ctx: Any, serial: str, pull_local: Optional[str],
 def _var_allowed(var: str) -> bool:
     if var in _GETVAR_WHITELIST:
         return True
-    return var.startswith("partition-type:") or var.startswith("has-slot:")
+    return (
+        var.startswith("partition-type:")
+        or var.startswith("partition-size:")
+        or var.startswith("has-slot:")
+    )
 
 
 def _parse_getvar(raw: str) -> str:
@@ -875,7 +1065,7 @@ def _validate_boot_image(path: str) -> None:
             actionable="blocker",
         )
     footer = data[-64:]
-    if footer[:8] != b"AVBf":
+    if footer[:4] != b"AVBf":
         raise MCPError(
             ErrorCode.BOOT_IMAGE_INVALID,
             "末尾 64 字节起始 4 字节非 AVBf（A4.2）",
