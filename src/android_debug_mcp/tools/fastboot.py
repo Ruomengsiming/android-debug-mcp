@@ -4,7 +4,11 @@
 - fastboot_flash：**白名单分区**；boot/system/recovery（带前置备份）= L1；其余可逆白名单 = L2；
   引导链分区 = L4（REDLINE，需 allow_bootloader_flash + 硬开关 + 物理授权）。
   boot 镜像 §11.4 校验（AVB 页脚 +12/+20/+28）通过否则**绝不刷**（BOOT_IMAGE_INVALID）。
+  ``slots`` ∈ {active,a,b,both}：both 优先刷逻辑 ``partition_ab``（getvar partition-type 有效），
+  否则按 ``_a`` 再 ``_b`` 槽对两条命令；槽对**两个槽都必须已备份**，部分失败如实
+  partial:true + flashed/failed（绝不冒充全部成功）。
 - fastboot_reboot：**显式 target 必填**；裸 reboot 拒（R2）；target=edl 需 L3 二次审批。
+  wait=true（默认）下发成功后等目标态出现并确认（confirmed/mode/elapsedMs），超时 confirmed:false。
 - fastboot_set_active：**默认禁止**（R2）；显式 security.allow_set_active=true 后按 L2 令牌。
 - recovery_sideload：`adb -s <serial> sideload <file>`（recovery 域）；L2 + 确认令牌；标 **unverified**。
 - recovery_screenshot：按设备 mode 分派（system→`screencap`；recovery→按 `recovery.capture.mode`
@@ -28,7 +32,7 @@ import struct
 import tempfile
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..errors import ErrorCode, MCPError
 from ..registry import Tool, ToolRegistry
@@ -37,6 +41,7 @@ from ._common import (
     ANNOT_READ,
     ANNOT_WRITE,
     SERIAL_ARG,
+    _wait_for_mode,
     arg_bool,
     arg_int,
     arg_str,
@@ -46,6 +51,7 @@ from ._common import (
     host_tool,
     policy_engine,
     read_only_snapshot,
+    reboot_wait_timeout_ms,
     require_mode_readonly,
     run_shell,
     state_mgr,
@@ -54,6 +60,10 @@ from ._common import (
 _GETVAR_WHITELIST = ("current-slot", "slot-count", "product", "version")
 _REBOOT_TARGETS = ("recovery", "system", "bootloader", "edl")
 _SLOT_VALUES = ("_a", "_b")
+_SLOTS_VALUES = ("active", "a", "b", "both")
+# 逻辑分区类型名判定：单 token、字符集内、非已知否定值 → 有效（否则如实「无逻辑分区」，绝不编造）。
+_LOGICAL_TYPE_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+_LOGICAL_TYPE_NEGATIVE = ("error", "warning", "not found", "unknown", "no such", "not supported", "invalid")
 
 
 def register(registry: ToolRegistry) -> None:
@@ -86,16 +96,22 @@ def register(registry: ToolRegistry) -> None:
         Tool(
             name="fastboot_flash",
             description="刷写白名单分区。写操作 → 闸三（L1 敏感分区 boot/system/recovery 需前置备份 + 确认令牌）；"
-                        "默认禁止引导链（L4）；boot 镜像 §11.4 校验通过否则绝不刷。",
+                        "默认禁止引导链（L4）；boot 镜像 §11.4 校验通过否则绝不刷。"
+                        "slots ∈ {active,a,b,both}：both 优先刷逻辑 partition_ab，否则按 _a 再 _b 槽对两条命令；"
+                        "槽对两槽都必须已备份，部分失败如实 partial:true。",
             input_schema={
                 "type": "object",
                 "required": ["partition", "image"],
                 "properties": {
                     "partition": {"type": "string", "description": "白名单分区"},
                     "image": {"type": "string", "description": "本地镜像，校验存在"},
-                    "slot": {"type": "string", "enum": list(_SLOT_VALUES)},
+                    "slots": {"type": "string", "enum": list(_SLOTS_VALUES),
+                              "description": "默认 active（刷 partition 无后缀）；a/b 刷 partition_a/_b；"
+                                             "both 优先逻辑 partition_ab，否则 _a+_b 槽对两条命令"},
+                    "slot": {"type": "string", "enum": list(_SLOT_VALUES),
+                             "description": "旧参数（向后兼容）：_a→slots=a，_b→slots=b；与 slots 都传且不一致 → INVALID_ARG"},
                     "backupPath": {"type": "string", "description": "该分区当前内容的分区级备份（本地文件）；"
-                                                              "与 backupSha256 成对，校验通过即视为已备份"},
+                                                                  "与 backupSha256 成对，校验通过即视为已备份"},
                     "backupSha256": {"type": "string", "description": "backupPath 的 sha256，与文件实际哈希一致才放行"},
                     "confirmToken": {"type": "string", "description": "确认令牌"},
                     "serial": SERIAL_ARG,
@@ -134,12 +150,18 @@ def register(registry: ToolRegistry) -> None:
     registry.register(
         Tool(
             name="fastboot_reboot",
-            description="显式目标 reboot。禁止裸 reboot（R2）；target=edl 需 L3 二次审批。",
+            description="显式目标 reboot。禁止裸 reboot（R2）；target=edl 需 L3 二次审批。"
+                        "wait=true（默认）下发成功后等目标态出现并确认（confirmed/mode/elapsedMs）。",
             input_schema={
                 "type": "object",
                 "required": ["target"],
                 "properties": {
                     "target": {"type": "string", "enum": list(_REBOOT_TARGETS)},
+                    "wait": {"type": "boolean",
+                             "description": "默认 true：reboot 下发成功后等目标态出现并确认；"
+                                            "false=立即返回 {target, waitFor}（不加等待字段）"},
+                    "timeoutMs": {"type": "integer",
+                                  "description": "等目标态出现的总超时；默认 transport.reboot_wait_timeout_ms（120000）"},
                     "confirmToken": {"type": "string", "description": "recovery/system/edl 需确认"},
                     "secondConfirm": {"type": "boolean", "description": "target=edl 需二次人工确认"},
                     "serial": SERIAL_ARG,
@@ -374,13 +396,88 @@ def _validate_backup_input(
     return meta
 
 
+def _logical_partition_type(ctx: Any, serial: str, name: str) -> Optional[str]:
+    """`fastboot getvar partition-type:<name>`；返回有效类型名（如 ``super``）或 None（无此逻辑分区）。
+
+    有效类型 = 单 token、字符集内、非已知否定值；其余（``(unknown)`` / ``not found`` / …）
+    → None（如实当作「无逻辑分区」，绝不编造）。getvar 失败（设备离开 fastboot 态）→ None，
+    由调用方回退槽对处理。
+    """
+    try:
+        fb = host_tool(ctx, "fastboot_path")
+        argv = [fb]
+        if serial:
+            argv += ["-s", serial]
+        argv += ["getvar", f"partition-type:{name}"]
+        res = ctx.exec.run_host(argv, timeout_ms=15000)
+        if res.exit_code != 0:
+            return None
+        value = _parse_getvar(command_output(res)).strip()
+        if not value or not _LOGICAL_TYPE_RE.match(value):
+            return None
+        if value.lower().startswith(_LOGICAL_TYPE_NEGATIVE):
+            return None
+        return value
+    except Exception:
+        return None
+
+
+def _flash_targets(ctx: Any, serial: str, partition: str, slots: str) -> Tuple[List[str], List[str]]:
+    """``slots`` → (刷写目标名列表, 对应备份登记槽位键列表)。
+
+    - ``active`` → [partition]（键空串）；
+    - ``a``/``b`` → [partition_a] / [partition_b]；
+    - ``both`` → 优先逻辑分区：``getvar partition-type:<partition>_ab`` 有效 → 一次刷
+      [partition_ab]（键空串）；否则槽对 [partition_a, partition_b]（两条命令）。
+      绝不猜：探测不到有效类型即按槽对处理。
+    """
+    if slots == "a":
+        return [partition + "_a"], ["_a"]
+    if slots == "b":
+        return [partition + "_b"], ["_b"]
+    if slots == "both":
+        if _logical_partition_type(ctx, serial, partition + "_ab"):
+            return [partition + "_ab"], [""]
+        return [partition + "_a", partition + "_b"], ["_a", "_b"]
+    return [partition], [""]
+
+
 def fastboot_flash(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
+    """刷写白名单分区（闸三）。
+
+    ``slots`` ∈ {active,a,b,both} 解析刷写目标：
+    - ``active`` → [partition]（无后缀；向后兼容旧 ``slot`` 缺省）；
+    - ``a``/``b`` → [partition_a] / [partition_b]；
+    - ``both`` → ``getvar partition-type:<partition>_ab`` 有效 → 逻辑 [partition_ab]（一次，键空串）；
+      否则槽对 [partition_a, partition_b]（两条命令，按 _a 再 _b）。
+    槽对**两个槽都必须已备份**（会话级登记，或 EDL 整闪存）；显式 backupPath/backupSha256
+    在槽对分支被拒（一个文件代表不了两槽）。每条命令各自检查 exit_code：
+    全部成功 → partial:false；部分失败 → partial:true + flashed/failed（绝不冒充全部成功）；
+    全部失败 → 抛错（与旧的单条失败语义一致）。
+    """
     partition = arg_str(params, "partition", required=True)
     image = arg_str(params, "image", required=True)
+    slots = arg_str(params, "slots", default="active", choices=list(_SLOTS_VALUES))
     slot = arg_str(params, "slot", choices=list(_SLOT_VALUES))
     confirm_token = arg_str(params, "confirmToken")
     backup_path = arg_str(params, "backupPath")
     backup_sha256 = arg_str(params, "backupSha256")
+
+    # 向后兼容：旧 slot="_a" → slots="a"；两者都传且不一致 → INVALID_ARG（绝不猜）。
+    if slot is not None:
+        legacy = slot[1:]  # "_a" -> "a"
+        slots_given = "slots" in params
+        if slots_given and slots != legacy:
+            raise MCPError(
+                ErrorCode.INVALID_ARG,
+                f"slot={slot!r} 与 slots={slots!r} 不一致",
+                hint="只传其一：slot（_a/_b）是旧参数，slots ∈ {active,a,b,both} 是新参数；两者都传必须一致",
+                evidence={"slot": slot, "slots": slots},
+                level="L0",
+                actionable="blocker",
+            )
+        if not slots_given:
+            slots = legacy
 
     if not os.path.isfile(image):
         raise MCPError(
@@ -403,19 +500,38 @@ def fastboot_flash(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     base = fastboot_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
 
+    # 解析刷写目标（both 需 getvar 探测逻辑分区；无逻辑分区 → 槽对）。
+    targets, slot_keys = _flash_targets(ctx, serial, partition, slots)
+    slot_pair = len(targets) == 2 and slot_keys == ["_a", "_b"]
+
     # §8 闸三前置：敏感分区（boot/system/recovery）写前必须「该分区当前内容」的备份。
     # ① 显式 backupPath+backupSha256：本地校验（sha256 硬 + 分区大小尽力查），通过即登记；
     # ② 否则查会话级登记（含 EDL 整闪存备份）。
-    # 备份登记按 (serial, partition, slot) 键控；写目标带 slot 时必须同槽命中（跨槽不豁免）。
-    if backup_path or backup_sha256:
-        backup_meta = _validate_backup_input(ctx, serial, partition, slot, backup_path, backup_sha256)
-        mark_backup(ctx, serial, partition, slot=slot or "", **backup_meta)
-        backup_ok = True
+    # 备份登记按 (serial, partition, slot) 键控；写目标带槽时必须同槽命中（跨槽不豁免）。
+    if slot_pair:
+        if backup_path or backup_sha256:
+            raise MCPError(
+                ErrorCode.INVALID_ARG,
+                "slots=both 刷槽对（partition_a + partition_b）需两个槽都备份，单个 backupPath 代表不了两槽",
+                hint=f"用 fastboot_backup_partition 分别备份 {partition}_a 与 {partition}_b；"
+                     f"或显式 slots=active/a/b 只刷一个槽（此时 backupPath 才有效）",
+                evidence={"partition": partition, "slots": "both", "targets": targets},
+                level="L0",
+                actionable="needs_backup",
+            )
+        backup_ok = is_backed_up(ctx, serial, partition, "_a") and is_backed_up(ctx, serial, partition, "_b")
     else:
-        backup_ok = is_backed_up(ctx, serial, partition, slot or "")
+        resolved_slot = slot_keys[0]
+        if backup_path or backup_sha256:
+            backup_meta = _validate_backup_input(ctx, serial, partition, resolved_slot, backup_path, backup_sha256)
+            mark_backup(ctx, serial, partition, slot=resolved_slot, **backup_meta)
+            backup_ok = True
+        else:
+            backup_ok = is_backed_up(ctx, serial, partition, resolved_slot)
 
     plan = {
-        "tool": "fastboot_flash", "partition": partition, "image": image, "slot": slot,
+        "tool": "fastboot_flash", "partition": partition, "image": image, "slots": slots,
+        "targets": targets, "slot": slot,
         "state": {"serial": serial, "mode": base.get("mode")},
     }
     if policy is not None:
@@ -435,25 +551,46 @@ def fastboot_flash(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
             return decision["payload"]
 
     fb = host_tool(ctx, "fastboot_path")
-    argv = [fb, "flash"]
-    if slot:
-        argv.append(partition + slot)
-    else:
-        argv.append(partition)
-    argv.append(image)
-    # 刷写是长操作：timeout_ms=None = 显式不设超时（exec.run_host 语义），非默认值。
-    res = ctx.exec.run_host(argv, timeout_ms=None)
-    if res.exit_code != 0:
+    flashed: List[str] = []
+    failed: List[Dict[str, Any]] = []
+    for target_name, slot_key in zip(targets, slot_keys):
+        argv = [fb, "flash", target_name, image]
+        # 刷写是长操作：timeout_ms=None = 显式不设超时（exec.run_host 语义），非默认值。
+        res = ctx.exec.run_host(argv, timeout_ms=None)
+        if res.exit_code != 0:
+            failed.append({
+                "target": target_name, "slot": slot_key, "exitCode": res.exit_code,
+                "stdout": (res.stdout or "")[:256], "stderr": (res.stderr or "")[:256],
+            })
+            continue
+        mark_write(ctx, serial, partition, slot_key)
+        flashed.append(target_name)
+
+    if not flashed:
+        first = failed[0]
         raise MCPError(
             ErrorCode.BUSINESS_FAILURE,
-            f"fastboot flash 失败: {res.stdout.strip() or res.stderr.strip()}",
+            f"fastboot flash 失败: {first['stdout'].strip() or first['stderr'].strip()}",
             hint="检查镜像与分区；fastboot 可见",
-            evidence={"exitCode": res.exit_code, "stdout": res.stdout[:256], "stderr": res.stderr[:256]},
+            evidence={"exitCode": first["exitCode"], "targets": targets,
+                      "stdout": first["stdout"], "stderr": first["stderr"]},
             level=level,
             actionable="retryable",
         )
-    mark_write(ctx, serial, partition, slot or "")
-    return {"partition": partition, "slot": slot, "image": image, "sha256": _sha256_file(image), "size": os.path.getsize(image)}
+    result = {
+        "partition": partition,
+        "slots": slots,
+        "slot": "_a/_b" if slot_pair else slot_keys[0],
+        "targets": targets,
+        "image": image,
+        "sha256": _sha256_file(image),
+        "size": os.path.getsize(image),
+        "flashed": flashed,
+        "partial": bool(failed),
+    }
+    if failed:
+        result["failed"] = failed
+    return result
 
 
 def _device_in_fastboot(ctx: Any, serial: Optional[str]) -> bool:
@@ -565,9 +702,19 @@ def fastboot_backup_partition(params: Dict[str, Any], ctx: Any) -> Dict[str, Any
 
 
 def fastboot_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
+    """显式目标 reboot（`fastboot reboot <target>`）。
+
+    wait=true（默认）：reboot 下发成功后轮询直到目标态出现并确认，返回
+    {target, waitFor, confirmed, mode, elapsedMs}；超时 → confirmed:false（绝不抛错）。
+    wait=false：立即返回 {target, waitFor}（不加等待字段）。
+    """
     target = arg_str(params, "target", required=True, choices=list(_REBOOT_TARGETS))
     confirm_token = arg_str(params, "confirmToken")
     second_confirm = arg_bool(params, "secondConfirm", False)
+    wait = arg_bool(params, "wait", True)
+    timeout_ms = arg_int(params, "timeoutMs", default=None, min=1)
+    if timeout_ms is None:
+        timeout_ms = reboot_wait_timeout_ms(ctx)
     policy = policy_engine(ctx)
     # 闸二：裸 reboot 拒（R2）；显式 target 返回审批级（recovery/system/bootloader=L1，edl=L3）。
     level = policy.check_reboot_target(target) if policy is not None else ("L3" if target == "edl" else "L1")
@@ -575,7 +722,8 @@ def fastboot_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     # fastboot 态 adb 不可见 → 经 fastboot devices 解析目标（否则永远「不在可连接状态」）。
     base = fastboot_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
-    plan = {"tool": "fastboot_reboot", "target": target, "state": {"serial": serial, "mode": base.get("mode")}}
+    plan = {"tool": "fastboot_reboot", "target": target, "wait": wait, "timeoutMs": timeout_ms,
+            "state": {"serial": serial, "mode": base.get("mode")}}
     if policy is not None:
         # edl 属 L3 二次审批（备份不适用于重启，无分区写入 → backup_done=True）。
         decision = policy.enforce(
@@ -606,7 +754,16 @@ def fastboot_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
             actionable="retryable",
         )
     wait_for = {"recovery": "recovery", "system": "system", "bootloader": "fastboot", "edl": "edl"}[target]
-    return {"target": target, "waitFor": wait_for}
+    if not wait:
+        return {"target": target, "waitFor": wait_for}
+    confirmed, last_mode, elapsed_ms = _wait_for_mode(ctx, serial, target, timeout_ms)
+    return {
+        "target": target,
+        "waitFor": wait_for,
+        "confirmed": confirmed,
+        "mode": last_mode,
+        "elapsedMs": elapsed_ms,
+    }
 
 
 def fastboot_set_active(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:

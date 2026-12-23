@@ -180,7 +180,7 @@
   `idempotentHint`），风险判定**反向从严**（§1.4）。
 - 返回值统一 `result`（§1.4）；下表只列 `result` 的字段，省略则为通用。
 
-### 2.1 `device`（状态快照、属性、分区表、挂载表、序列号校验、设备枚举）
+### 2.1 `device`（状态快照、属性、分区表、挂载表、序列号校验、设备枚举、recovery 挂载、显式 reboot）
 
 #### `device_status`
 - **用途**：返回设备状态快照（§5.1），供所有工具与客户端使用；写操作闸一以此为准。
@@ -225,12 +225,43 @@
 - **返回**：`{ mounts: [ { source, target, fstype, opts, isMountPoint } ] }`。
 - **可能错误**：`DEVICE_GONE`、`MULTIPLE_DEVICES`。**前置条件**：无。**dry-run**：`—`。
 
+#### `recovery_mounts`
+- **用途**：**recovery 域**挂载查询。读 `/proc/self/mountinfo`，给出挂载表 + 常见分区 `known` 视图
+  （`data`/`cache`/`system`/`vendor`/`boot`/`recovery`/`persist`），让调用方一眼看出 `/data`
+  是否解密挂载（决定能否 push/pull 到 `/data`）。
+- **参数**：`serial`（string，`?`，缺省按 `resolve_serial`）。L0 只读，**无确认令牌**。
+- **返回**：
+  `{ data: { mounted, fstype, source, opts, decrypted }, mounts: [ … ], known: { <name>: { mounted, fstype } } }`；
+  `known[name]` 未出现在 mountinfo → `{ mounted: false, fstype: null }`（如实）。
+- **`data.decrypted` 是派生判定，不是独立探针**：`/data` 在 mountinfo 中挂在真文件系统
+  （`data.mounted=true`）即视为可用/已解密——这是从挂载表推出的结论，不单独探测 `/data` 加密状态。
+- **可能错误**：`WRONG_MODE`（非 recovery；hint 指向 `device_mounts`）、`DEVICE_GONE`（设备不在 adb 域）、
+  `MULTIPLE_DEVICES`。读 mountinfo 失败 → `BUSINESS_FAILURE`（不静默空返回）。
+- **前置条件**：`mode=recovery`。**dry-run**：`—`。**审批级**：`L0`。
+
 #### `device_serial_check`
 - **用途**：校验设备 serial 与配置期望一致（`device.expected_serial`）。
 - **参数**：`expected`（string，`?`，缺省取配置 `device.expected_serial`）、`serial`（string，`?`，缺省按 `resolve_serial`）。
 - **返回**：`{ serial, expected, match }`。
 - **可能错误**：`STATE_UNKNOWN`（serial 读不到）、`DEVICE_GONE`、`MULTIPLE_DEVICES`。
 - **前置条件**：无。**dry-run**：`—`。
+
+#### `device_reboot`
+- **用途**：**显式目标**的 reboot（`adb reboot <target>`），源为任一 adb 可连接态（system / recovery）。
+  `target=recovery / system / bootloader（fastboot）`。**禁止裸 reboot**（R2）。
+- **参数**：
+  | 名 | 类型 | 范围/默认 | 必填 |
+  |---|---|---|---|
+  | `target` | enum | `recovery`/`system`/`bootloader` | 是 |
+  | `wait` | boolean | 默认 `true`：reboot 下发成功后等目标态出现并确认；`false`=立即返回 `{target, waitFor}`（不加等待字段） | 否 |
+  | `timeoutMs` | integer | 等目标态出现的总超时；默认 `transport.reboot_wait_timeout_ms`（120000） | 否 |
+  | `confirmToken` | string | L2 确认令牌 | 否 |
+  | `serial` | string | 目标设备序列号；缺省按 `resolve_serial` | 否 |
+- **返回**：`wait=false` → `{ target, waitFor: "recovery"|"system"|"fastboot" }`；
+  `wait=true` → `{ target, waitFor, confirmed: bool, mode: <最后观察到>, elapsedMs: int }`
+  （成功 `confirmed:true` + `mode=<目标态>`；**超时 → `confirmed:false`** + 最后观察态，**绝不抛错/编造**）。
+- **可能错误**：`REDLINE`（裸 reboot）、`INVALID_ARG`、`NOT_AUTHORIZED`、`DEVICE_GONE`、`MULTIPLE_DEVICES`。
+- **前置条件**：adb 可见（源 system/recovery）。**dry-run**：`√`。**审批级**：`L2`。
 
 ### 2.2 `shell`（脚本执行、后台作业与等待/取日志、中断）
 
@@ -532,9 +563,40 @@
 
 #### `fastboot_flash`
 - **用途**：刷写**白名单分区**（§1.3）。写操作 → 闸三。**默认禁止引导链**。
-- **参数**：`partition`（必填，白名单）、`image`（必填，本地，校验存在）、`slot`（`?`，`_a`/`_b`）、`confirmToken`（必填）。
-- **返回**：`{ partition, slot, image, sha256, size }`。
-- **可能错误**：`REDLINE`（分区不在白名单/引导链未解锁）、`NOT_AUTHORIZED`、`CONFIRMATION_REQUIRED`、
+  `slots` ∈ `{active, a, b, both}`（默认 `active`）控制 A/B 槽位刷写。
+- **参数**：
+  | 名 | 类型 | 范围/默认 | 必填 |
+  |---|---|---|---|
+  | `partition` | string | 白名单分区（§1.3） | 是 |
+  | `image` | string | **本地镜像**，校验存在 | 是 |
+  | `slots` | enum | `active`/`a`/`b`/`both`；默认 `active` | 否 |
+  | `slot` | string | **旧参数（向后兼容）**：`_a`→`slots=a`、`_b`→`slots=b`；与 `slots` 都传且不一致 → `INVALID_ARG` | 否 |
+  | `backupPath` | string | 该分区当前内容的分区级备份（本地文件）；与 `backupSha256` 成对 | 否 |
+  | `backupSha256` | string | `backupPath` 的 sha256，与文件实际哈希一致才放行 | 否 |
+  | `confirmToken` | string | 确认令牌（L1 敏感分区必填） | 否 |
+  | `serial` | string | 目标设备序列号；缺省按 `resolve_serial` | 否 |
+- **slots 解析**：
+  - `active` → 刷 `[partition]`（无后缀）；
+  - `a`/`b` → 刷 `[partition_a]` / `[partition_b]`；
+  - `both` → 若 `fastboot getvar partition-type:<partition>_ab` 返回**有效类型** → 刷
+    `[partition_ab]`（逻辑分区一次，备份键 `slot=""`）；否则刷
+    `[partition_a, partition_b]`（两条命令，按 `_a` 再 `_b`）。
+- **备份闸（§8）**：
+  - `active`/`a`/`b`：同现逻辑（`is_backed_up(serial, partition, 槽位)` 或显式 `backupPath`/`backupSha256`）。
+  - `both` 逻辑 `_ab`：`is_backed_up(serial, partition, "")` 或显式 `backupPath`（一个文件即逻辑分区内容，合法）。
+  - `both` 槽对：**两个槽都必须已备份**
+    `is_backed_up(serial, partition, "_a") and is_backed_up(serial, partition, "_b")`（或 EDL 整闪存）；
+    **显式 `backupPath`/`backupSha256` 在此分支被拒**（`INVALID_ARG`，hint：一个文件代表不了两槽，
+    用 `fastboot_backup_partition` 分别备份 `partition_a` 与 `partition_b`）。
+- **返回**：
+  `{ partition, slots, slot, targets: [...], image, sha256, size, flashed: [...], partial: bool }`
+  （`slot` 为解析后的槽位后缀：`""`/`_a`/`_b`，槽对为 `"_a/_b"`；`targets`=意图刷写目标，
+  `flashed`=实际成功目标）。
+  **槽对部分失败**（第一条成功、第二条失败）→ `{ partial: true, flashed: [...], failed: [...] }`
+  （`failed` 每项 `{ target, slot, exitCode, stdout, stderr }`），已刷的照常 `mark_write`——
+  **绝不冒充全部成功**；全部失败 → `BUSINESS_FAILURE`。
+- **可能错误**：`REDLINE`（分区不在白名单/引导链未解锁）、`INVALID_ARG`（slots/slot 冲突、槽对显式备份）、
+  `NOT_AUTHORIZED`、`CONFIRMATION_REQUIRED`、`BACKUP_REQUIRED`、
   `BOOT_IMAGE_INVALID`（§11.4 校验失败）、`TOOL_MISSING`、`DEVICE_GONE`。
 - **前置条件**：fastboot 可见（目标经 `fastboot devices` 解析，§2.8 注）；分区在白名单；boot 镜像校验通过（§11.4，否则**绝不刷**）；`confirmToken` 有效。
 - **审批级**：`boot`/`system`/`recovery` 带前置备份 = **L1**；其余可逆白名单分区 = **L2**；引导链分区 = **L4**（拒绝）。
@@ -543,8 +605,13 @@
 #### `fastboot_reboot`
 - **用途**：**显式目标**的 reboot。**禁止**裸 `fastboot reboot`（会进系统且可能触发槽位切换，F17/R2）。
   含 `target=edl`（进入 9008/EDL，L3）。
-- **参数**：`target`（enum，`recovery`/`system`/`bootloader`/`edl`，必填）、`confirmToken`（`?`，`recovery`/`system`/`edl` 需确认）。
-- **返回**：`{ target, waitFor: "recovery"|"system"|"fastboot"|"edl" }`。
+- **参数**：`target`（enum，`recovery`/`system`/`bootloader`/`edl`，必填）、
+  `wait`（boolean，默认 `true`：reboot 下发成功后等目标态出现并确认；`false`=立即返回 `{target, waitFor}`）、
+  `timeoutMs`（integer，等目标态总超时；默认 `transport.reboot_wait_timeout_ms`（120000））、
+  `confirmToken`（`?`，`recovery`/`system`/`edl` 需确认）、`secondConfirm`（`?`，`target=edl` 二次人工确认）。
+- **返回**：`wait=false` → `{ target, waitFor: "recovery"|"system"|"fastboot"|"edl" }`；
+  `wait=true` → `{ target, waitFor, confirmed: bool, mode: <最后观察到>, elapsedMs: int }`
+  （成功 `confirmed:true` + `mode=<目标态>`；**超时 → `confirmed:false`** + 最后观察态，**绝不抛错/编造**）。
 - **可能错误**：`REDLINE`（裸 reboot）、`NOT_AUTHORIZED`、`LEVEL_UPGRADE_REQUIRED`、`DEVICE_GONE`。
 - **前置条件**：fastboot 可见（目标经 `fastboot devices` 解析，§2.8 注）；`target=edl` 需 **L3 二次审批**（§1.3.1）。**dry-run**：`√`。
 

@@ -1,6 +1,8 @@
-"""device 工具族（§2.1）：device_status / device_list / device_props / device_partitions / device_mounts / device_serial_check。
+"""device 工具族（§2.1）：device_status / device_list / device_props / device_partitions / device_mounts / device_serial_check / device_reboot。
 
-全部 L0 只读；readOnlyHint=true。只读探测（getprop / /proc / mountinfo），不触发 /data 写探针。
+全部 L0 只读（device_mounts / recovery_mounts / device_status / device_list / device_props /
+device_partitions / device_serial_check）；readOnlyHint=true。只读探测（getprop / /proc / mountinfo），
+不触发 /data 写探针。device_reboot 为 L2 写操作（显式 target + 确认令牌，可选等待目标态）。
 """
 
 from __future__ import annotations
@@ -14,11 +16,14 @@ from ._common import (
     ANNOT_READ,
     ANNOT_WRITE,
     SERIAL_ARG,
+    _wait_for_mode,
     arg_bool,
+    arg_int,
     arg_str,
     command_output,
     policy_engine,
     read_only_snapshot,
+    reboot_wait_timeout_ms,
     run_shell,
     host_tool,
     state_mgr,
@@ -28,6 +33,7 @@ _BLOCK_DEVICE_PREFIXES = ("mmcblk", "sda", "sdb", "sdc", "sdd", "nvme", "vda", "
 _SLOT_VALUES = ("_a", "_b")
 _FASTBOOT_PARTITIONS = ("boot", "recovery", "system", "vendor", "dtbo", "userdata", "cache", "persist")
 _DEVICE_REBOOT_TARGETS = ("recovery", "system", "bootloader")
+_RECOVERY_KNOWN_PARTITIONS = ("data", "cache", "system", "vendor", "boot", "recovery", "persist")
 
 
 def register(registry: ToolRegistry) -> None:
@@ -133,13 +139,19 @@ def register(registry: ToolRegistry) -> None:
             name="device_reboot",
             description="显式目标 reboot（adb reboot <target>）：从 system 或 recovery 出发，"
                         "target=recovery / system / bootloader（fastboot）。"
-                        "禁止裸 reboot（R2）；L2 确认令牌，默认 dry-run。",
+                        "禁止裸 reboot（R2）；L2 确认令牌，默认 dry-run；"
+                        "wait=true（默认）下发成功后等目标态出现并确认（confirmed/mode/elapsedMs）。",
             input_schema={
                 "type": "object",
                 "required": ["target"],
                 "properties": {
                     "target": {"type": "string", "enum": list(_DEVICE_REBOOT_TARGETS),
                                "description": "recovery / system / bootloader（fastboot）"},
+                    "wait": {"type": "boolean",
+                             "description": "默认 true：reboot 下发成功后等目标态出现并确认；"
+                                            "false=立即返回 {target, waitFor}（不加等待字段）"},
+                    "timeoutMs": {"type": "integer",
+                                  "description": "等目标态出现的总超时；默认 transport.reboot_wait_timeout_ms（120000）"},
                     "confirmToken": {"type": "string", "description": "L2 确认令牌"},
                     "serial": SERIAL_ARG,
                 },
@@ -148,6 +160,21 @@ def register(registry: ToolRegistry) -> None:
             annotations=dict(ANNOT_WRITE),
             risk_level="L2",
             handler=device_reboot,
+        )
+    )
+    registry.register(
+        Tool(
+            name="recovery_mounts",
+            description="recovery 域挂载查询：解析 /proc/self/mountinfo，给出挂载表与常见分区 "
+                        "known 视图（/data 是否解密挂载，决定能否 push/pull 到 /data）。L0 只读。",
+            input_schema={
+                "type": "object",
+                "properties": {"serial": SERIAL_ARG},
+                "additionalProperties": False,
+            },
+            annotations=dict(ANNOT_READ),
+            risk_level="L0",
+            handler=recovery_mounts,
         )
     )
 
@@ -312,9 +339,16 @@ def device_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
 
     target 白名单 recovery / system / bootloader（fastboot）。裸 reboot 由闸二 R2 拒；
     显式 target → L1 确认令牌，默认 dry-run（返回 confirmToken，绝不先斩后奏）。
+    wait=true（默认）：reboot 下发成功后轮询直到目标态出现并确认，返回
+    {target, waitFor, confirmed, mode, elapsedMs}；超时 → confirmed:false（绝不抛错）。
+    wait=false：立即返回 {target, waitFor}（不加等待字段）。
     """
     target = arg_str(params, "target", required=True, choices=list(_DEVICE_REBOOT_TARGETS))
     confirm_token = arg_str(params, "confirmToken")
+    wait = arg_bool(params, "wait", True)
+    timeout_ms = arg_int(params, "timeoutMs", default=None, min=1)
+    if timeout_ms is None:
+        timeout_ms = reboot_wait_timeout_ms(ctx)
     policy = policy_engine(ctx)
     # R2：裸/非法 target 拒（target 已 choices 限定；此处与 fastboot_reboot 共用 R2 语义）。
     if policy is not None:
@@ -325,7 +359,8 @@ def device_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     # 目标经 adb 可连接状态解析（system 态；recovery 态 adb 也可见，可 reboot 出域）。
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
-    plan = {"tool": "device_reboot", "target": target, "state": {"serial": serial, "mode": base.get("mode")}}
+    plan = {"tool": "device_reboot", "target": target, "wait": wait, "timeoutMs": timeout_ms,
+            "state": {"serial": serial, "mode": base.get("mode")}}
     if policy is not None:
         decision = policy.enforce(
             level,
@@ -353,7 +388,71 @@ def device_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
             actionable="retryable",
         )
     wait_for = {"recovery": "recovery", "system": "system", "bootloader": "fastboot"}[target]
-    return {"target": target, "waitFor": wait_for}
+    if not wait:
+        return {"target": target, "waitFor": wait_for}
+    confirmed, last_mode, elapsed_ms = _wait_for_mode(ctx, serial, target, timeout_ms)
+    return {
+        "target": target,
+        "waitFor": wait_for,
+        "confirmed": confirmed,
+        "mode": last_mode,
+        "elapsedMs": elapsed_ms,
+    }
+
+
+def recovery_mounts(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
+    """recovery 域挂载查询（L0 只读）：读 /proc/self/mountinfo，给出挂载表与常见分区 known 视图。
+
+    ``data.decrypted`` 是**派生判定，不是独立探针**：/data 在 mountinfo 中挂在真文件系统
+    （data.mounted=true）即视为可用/已解密——这是从挂载表推出的结论，不是单独探测
+    /data 的加密状态；未挂载即 mounted:false + decrypted:false（如实，绝不编造）。
+    """
+    try:
+        base = read_only_snapshot(ctx, arg_str(params, "serial"))
+    except MCPError as exc:
+        if exc.code == ErrorCode.DEVICE_GONE:
+            raise MCPError(
+                ErrorCode.WRONG_MODE,
+                "设备不在 adb 域（可能处于 fastboot/edl 或未连接），无法读 recovery 挂载表",
+                hint="确认设备 adb 可见且处于 recovery；fastboot/edl 域不支持本工具",
+                evidence={"tool": "recovery_mounts", "transportError": exc.code.value, "detail": exc.message},
+                level="L0",
+                actionable="retryable",
+            ) from exc
+        raise
+    mode = base.get("mode")
+    if mode != "recovery":
+        raise MCPError(
+            ErrorCode.WRONG_MODE,
+            f"recovery_mounts 需域 ∈ {{recovery}}，当前 mode={mode}",
+            hint="system 域请用 device_mounts（同样读 /proc/self/mountinfo）；recovery 域才用本工具",
+            evidence={"tool": "recovery_mounts", "mode": mode, "allowed": ["recovery"]},
+            level="L0",
+            actionable="retryable",
+        )
+    serial = base["serial"]
+    res = run_shell(ctx, serial, "cat", "/proc/self/mountinfo")
+    _require_ok("recovery_mounts", "/proc/self/mountinfo", res)
+    mounts = _parse_mountinfo(res.stdout)
+    by_target: Dict[str, Dict[str, Any]] = {}
+    for m in mounts:
+        by_target.setdefault(m["target"].rstrip("/"), m)
+    known: Dict[str, Dict[str, Any]] = {}
+    for name in _RECOVERY_KNOWN_PARTITIONS:
+        entry = by_target.get("/" + name)
+        if entry is not None:
+            known[name] = {"mounted": True, "fstype": entry["fstype"]}
+        else:
+            known[name] = {"mounted": False, "fstype": None}
+    data_entry = by_target.get("/data") or {}
+    data_view = {
+        "mounted": bool(data_entry),
+        "fstype": data_entry.get("fstype"),
+        "source": data_entry.get("source"),
+        "opts": data_entry.get("opts"),
+        "decrypted": bool(data_entry),
+    }
+    return {"data": data_view, "mounts": mounts, "known": known}
 
 
 # ---- 解析器 ----

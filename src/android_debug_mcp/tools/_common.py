@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..errors import ErrorCode, MCPError
 
@@ -484,3 +484,83 @@ def arg_list(params: Dict[str, Any], key: str, *, default: Any = None) -> Any:
             actionable="blocker",
         )
     return value
+
+
+# ---- 重启后状态确认（device_reboot / fastboot_reboot 共享轮询助手，功能①）----
+
+# 目标 → 期望出现的 mode（bootloader 在 fastboot 域、recovery/system 在 adb 域、edl 在 9008）。
+_REBOOT_EXPECTED_MODE = {
+    "recovery": "recovery",
+    "system": "system",
+    "bootloader": "fastboot",
+    "fastboot": "fastboot",
+    "edl": "edl",
+}
+
+
+def reboot_wait_timeout_ms(ctx: Any) -> int:
+    """「重启后等目标态出现」总超时默认值（transport.reboot_wait_timeout_ms）。"""
+    return int(ctx.config.get_policy("transport.reboot_wait_timeout_ms"))
+
+
+def _observe_reboot_mode(ctx: Any, serial: str, target: str) -> Optional[str]:
+    """观察当前实际 mode（相对目标判据）；观察不到 → None（不是「不在目标态」）。
+
+    复用既有观察通道，绝不发明新的 adb/fastboot 解析：
+    - adb 侧（recovery/system）：transport.device_inventory() 的 devices 每项 {serial, mode}；
+    - fastboot 侧（bootloader/fastboot）：fastboot._fastboot_list_devices；
+    - edl 侧（edl）：edl._get_session().enumerate_fn 枚举 9008（未枚举到 → 如实 None）。
+    观察异常（设备重启瞬断/命令失败）一律吞掉返回 None——等待期间设备会断开重连，
+    这不是错误，绝不让轮询抛错（否则「等目标态」会炸成错误而非如实未确认）。
+    """
+    expected = _REBOOT_EXPECTED_MODE.get(str(target))
+    if expected is None:
+        return None
+    try:
+        if expected == "fastboot":
+            from .fastboot import _fastboot_list_devices
+
+            fb = host_tool(ctx, "fastboot_path")
+            listed = _fastboot_list_devices(ctx, fb)
+            return "fastboot" if any(d.get("serial") == serial for d in listed) else None
+        if expected == "edl":
+            from .edl import _get_session
+
+            session = _get_session(ctx)
+            devices = session.enumerate_fn(config=session.config)
+            return "edl" if devices else None
+        inv = ctx.transport.device_inventory()
+        for entry in inv.get("devices") or []:
+            if entry.get("serial") == serial:
+                return entry.get("mode") or "unknown"
+        return None
+    except Exception:
+        return None
+
+
+def _wait_for_mode(
+    ctx: Any, serial: str, target: str, timeout_ms: int
+) -> Tuple[bool, str, int]:
+    """重启后轮询等待目标态出现（device_reboot / fastboot_reboot 共享）。
+
+    返回 ``(confirmed, last_mode, elapsed_ms)``。**绝不抛错**：超时 → confirmed=False，
+    由调用方如实组结构化结果（不冒充成功）。轮询间隔取 ``transport.poll_interval_ms``
+    （默认 2000=2s）；以 ``time.monotonic()`` 计时。``mode`` 为最后观察到的实际态
+    （未观察到任何态则如实 ``"unknown"``，不编造）。
+    """
+    expected = _REBOOT_EXPECTED_MODE.get(str(target))
+    if expected is None:
+        return False, "unknown", 0
+    interval_s = float(max(int(ctx.config.get_policy("transport.poll_interval_ms")), 1)) / 1000.0
+    t0 = time.monotonic()
+    deadline = t0 + max(0, int(timeout_ms)) / 1000.0
+    last_mode: Optional[str] = None
+    while True:
+        obs = _observe_reboot_mode(ctx, serial, target)
+        if obs is not None:
+            last_mode = obs
+        if obs == expected:
+            return True, expected, int((time.monotonic() - t0) * 1000)
+        if time.monotonic() >= deadline:
+            return False, last_mode or "unknown", int((time.monotonic() - t0) * 1000)
+        time.sleep(interval_s)

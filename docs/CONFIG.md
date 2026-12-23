@@ -44,8 +44,9 @@
 | `transport.shell_timeout_ms` | `210000` | 是 | 前台 `adb shell` 超时（必须 < 220000） |
 | `transport.shell_hard_cap_ms` | `220000` | 否 | 硬上限（~220s 被掐断，F5），前台绝不越此 |
 | `transport.sideload_timeout_ms` | `600000` | 是 | `recovery_sideload` 长传输超时（默认 10min），独立于 shell 超时 |
-| `transport.poll_interval_ms` | `2000` | 是 | 后台作业文件轮询间隔 |
+| `transport.poll_interval_ms` | `2000` | 是 | 后台作业文件轮询间隔（也作 `device_reboot`/`fastboot_reboot` 等目标态轮询间隔） |
 | `transport.poll_max_wait_ms` | `3600000` | 是 | 后台作业最长等待（默认 1h） |
+| `transport.reboot_wait_timeout_ms` | `120000` | 是 | 重启后等目标态出现的总超时（`device_reboot`/`fastboot_reboot` 的 `wait=true` 轮询）；超时 → 返回 `confirmed:false`（如实，绝不抛错/编造） |
 | `transport.reconnect_state_reprobe` | `true` | 否 | **必须 true**：重连成功后重新判别状态（§6.3） |
 
 ### 2.3 状态判别（§4.2）

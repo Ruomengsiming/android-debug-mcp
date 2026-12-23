@@ -1,7 +1,7 @@
 """test_multi_device.py —— 多设备支持（§2 设计）注册与 device_list / MULTIPLE_DEVICES 单元测试。
 
 覆盖：
-- build_context 注册表大小 = 55（54 + fastboot_backup_partition），device_list 存在且 level=L0。
+- build_context 注册表大小 = 56（55 + recovery_mounts），device_list 存在且 level=L0。
 - MULTIPLE_DEVICES 不在 TRANSPORT_LAYER_CODES（业务层 blocker，§3）。
 - device_list 工具经注册表调用返回枚举 + targetSerial + ambiguous（不抛、不猜）。
 - 设备类工具 input_schema 含 serial 参数（透传到 resolve_serial）。
@@ -90,9 +90,9 @@ def _ctx(transport=None):
 
 
 class TestRegistryCount(unittest.TestCase):
-    def test_build_context_registers_55(self):
+    def test_build_context_registers_56(self):
         registry, _ctx_ = build_context()
-        self.assertEqual(len(registry.names()), 55)
+        self.assertEqual(len(registry.names()), 56)
 
     def test_device_list_present_l0(self):
         registry, _ = build_context()

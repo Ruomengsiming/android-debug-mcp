@@ -19,6 +19,9 @@ sideload_timeout_ms = 600000
 poll_interval_ms = 2000
 poll_max_wait_ms = 3600000
 reconnect_state_reprobe = true
+# 重启后等目标态出现的总超时（device_reboot / fastboot_reboot 的 wait=true 轮询）。
+# 超时 → 返回 confirmed:false（如实，绝不抛错/编造）。
+reboot_wait_timeout_ms = 120000
 
 # ---- §4.2 状态判别 ----
 [state.probe]

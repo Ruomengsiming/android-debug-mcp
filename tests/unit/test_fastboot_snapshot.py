@@ -139,8 +139,8 @@ class TestFastbootRebootInFastbootMode(unittest.TestCase):
     def test_reboot_passes_gate_in_fastboot_mode(self):
         exec_ = FakeExec()
         ctx = _ctx(exec_)
-        # 无 policy → L1 不拦；旧代码会在此前抛 DEVICE_GONE。
-        result = fastboot.fastboot_reboot({"target": "recovery"}, ctx)
+        # 无 policy → L1 不拦；旧代码会在此前抛 DEVICE_GONE。wait=False 隔离出「闸门放行 + 命令下发」。
+        result = fastboot.fastboot_reboot({"target": "recovery", "wait": False}, ctx)
         self.assertEqual(result, {"target": "recovery", "waitFor": "recovery"})
         self.assertIn(["fastboot", "reboot", "recovery"], exec_.calls)
 
@@ -148,7 +148,7 @@ class TestFastbootRebootInFastbootMode(unittest.TestCase):
         exec_ = FakeExec()
         ctx = _ctx(exec_, policy=_policy())
         # L1 重启只需 snapshot 非空（无需确认令牌）；fastboot 快照满足 → 直接执行。
-        result = fastboot.fastboot_reboot({"target": "recovery"}, ctx)
+        result = fastboot.fastboot_reboot({"target": "recovery", "wait": False}, ctx)
         self.assertEqual(result, {"target": "recovery", "waitFor": "recovery"})
         self.assertIn(["fastboot", "reboot", "recovery"], exec_.calls)
 
