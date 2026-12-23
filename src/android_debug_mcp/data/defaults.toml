@@ -43,6 +43,14 @@ allow_block_direct_write = false
 confirm_pm_clear = true
 deny_rm_rf_root = true
 path_whitelist = ["/data/local/tmp", "/sdcard", "/tmp", "/data/misc/*", "/data/adb/*"]
+# 只读路径白名单：仅 files_ls / files_stat / files_checksum 命中；files_push **不**走此表
+#（写入仍只认 security.path_whitelist），故加它不会连带开放 debugfs 写入。
+# 用于放行 /sys/kernel/debug/**（debugfs 在 Android 态默认不挂载；读不到就如实报 UNSUPPORTED/失败，绝不编造）。
+readonly_path_whitelist = ["/sys/kernel/debug/**"]
+# debugfs 危险读路径前缀：命中即 UNSUPPORTED（读取会触发内核重启，不是读失败）。
+# 默认空、按机型配置（真机实测：/sys/kernel/debug/ipa/ip4_rt、ip4_rt_hw、ip6_rt_hw 读即内核崩机重启；
+# 同目录 ip4_flt / ip4_flt_hw 安全）。
+dangerous_debugfs_read_paths = []
 allow_set_active = false
 l4_hard_switch = false
 
@@ -54,6 +62,13 @@ backup_dir = "./edl-backups"
 usb_vid_pid = [["0x05c6", "0x9008"], ["0x05c6", "0x900e"], ["0x05c6", "0x9025"]]
 # EDL 传输层默认超时（ms）
 timeout_ms = 2000
+
+# ---- §8 备份规范名（fastboot_backup_partition 省略 localPath 时）----
+[backup]
+# 备份规范名根目录（相对 cwd；建议配到刷机工作区）。
+# 省略 localPath 时按 <backup.dir>/<serial>/<partition>[_<slot>].img 推导并**原地覆盖**（防堆积），
+# 显式传 localPath 则覆盖调用方指定文件、不参与规范名。
+dir = "backups"
 
 # ---- §4.4 网络与连通性 ----
 [net]

@@ -112,13 +112,16 @@ def register(registry: ToolRegistry) -> None:
             name="fastboot_backup_partition",
             description="分区级备份（§8 闸三前置）。新机型设计限制：fastboot 态禁止读/备份分区，"
                         "仅支持系统态 adb root 或三方 recovery 下拉取 /dev/block/by-name/<partition>；"
-                        "fastboot 态显式 UNSUPPORTED。成功后登记会话级备份，供 fastboot_flash 过闸。",
+                        "fastboot 态显式 UNSUPPORTED。成功后登记会话级备份，供 fastboot_flash 过闸。"
+                        "省略 localPath 走规范名 <backup.dir>/<serial>/<partition>[_<slot>].img 并原地覆盖（防堆积）。",
             input_schema={
                 "type": "object",
-                "required": ["partition", "localPath"],
+                "required": ["partition"],
                 "properties": {
                     "partition": {"type": "string", "description": "分区名（by-name/<partition>，活动槽）"},
-                    "localPath": {"type": "string", "description": "本机保存路径（整分区原始镜像）"},
+                    "localPath": {"type": "string", "description": "本机保存路径（整分区原始镜像）。"
+                                                                      "省略 = 按规范名推导并原地覆盖，防堆积；"
+                                                                      "显式传 = 覆盖调用方指定文件"},
                     "serial": SERIAL_ARG,
                 },
                 "additionalProperties": False,
@@ -403,12 +406,13 @@ def fastboot_flash(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     # §8 闸三前置：敏感分区（boot/system/recovery）写前必须「该分区当前内容」的备份。
     # ① 显式 backupPath+backupSha256：本地校验（sha256 硬 + 分区大小尽力查），通过即登记；
     # ② 否则查会话级登记（含 EDL 整闪存备份）。
+    # 备份登记按 (serial, partition, slot) 键控；写目标带 slot 时必须同槽命中（跨槽不豁免）。
     if backup_path or backup_sha256:
         backup_meta = _validate_backup_input(ctx, serial, partition, slot, backup_path, backup_sha256)
-        mark_backup(ctx, serial, partition, **backup_meta)
+        mark_backup(ctx, serial, partition, slot=slot or "", **backup_meta)
         backup_ok = True
     else:
-        backup_ok = is_backed_up(ctx, serial, partition)
+        backup_ok = is_backed_up(ctx, serial, partition, slot or "")
 
     plan = {
         "tool": "fastboot_flash", "partition": partition, "image": image, "slot": slot,
@@ -448,7 +452,7 @@ def fastboot_flash(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
             level=level,
             actionable="retryable",
         )
-    mark_write(ctx, serial, partition)
+    mark_write(ctx, serial, partition, slot or "")
     return {"partition": partition, "slot": slot, "image": image, "sha256": _sha256_file(image), "size": os.path.getsize(image)}
 
 
@@ -465,6 +469,26 @@ def _device_in_fastboot(ctx: Any, serial: Optional[str]) -> bool:
     return bool(listed)
 
 
+def _active_slot(*snapshots: Any) -> str:
+    """从状态快照取设备活动槽（``_a``/``_b``）；取不到返回空串（绝不编造）。"""
+    for snap in snapshots:
+        if not snap:
+            continue
+        value = str(snap.get("slot") or "")
+        if value in _SLOT_VALUES:
+            return value
+    return ""
+
+
+def _canonical_backup_path(ctx: Any, serial: str, partition: str, slot: str) -> str:
+    """备份规范名：``<backup.dir>/<serial>/<partition>[_<slot>].img``（相对 cwd）。
+
+    目的：每分区只留一份工具产出的快照 —— 原地覆盖而非每次新建带时间戳的文件（防堆积）。
+    """
+    root = str(ctx.config.get_policy("backup.dir") or "backups").strip() or "backups"
+    return os.path.join(root, str(serial), f"{partition}{slot or ''}.img")
+
+
 def fastboot_backup_partition(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     """分区级备份（§8 闸三前置）。
 
@@ -473,10 +497,14 @@ def fastboot_backup_partition(params: Dict[str, Any], ctx: Any) -> Dict[str, Any
     - 三方 recovery（adbd 默认 root，可直接拉）。
     fastboot 态显式返回 UNSUPPORTED + 两条可行路径，绝不含糊报错。
     成功后登记到会话级备份 registry，供 fastboot_flash 过闸。
+
+    ``localPath`` 可选：省略 = 按规范名 ``<backup.dir>/<serial>/<partition>[_<slot>].img``
+    推导并**原地覆盖**（防堆积）；显式传 = 覆盖调用方指定文件。
     """
     partition = arg_str(params, "partition", required=True)
-    local_path = arg_str(params, "localPath", required=True)
+    local_path = arg_str(params, "localPath")
     serial_arg = arg_str(params, "serial")
+    canonical = not bool(local_path)
 
     try:
         base = read_only_snapshot(ctx, serial_arg)
@@ -494,12 +522,19 @@ def fastboot_backup_partition(params: Dict[str, Any], ctx: Any) -> Dict[str, Any
 
     mode = base.get("mode")
     serial = base["serial"]
+    full_snap = None
     if mode == "system":
         # 系统态读 /dev/block/by-name/* 需 root（非 root → NO_ROOT，明确提示而非静默空拉）。
-        snap = full_snapshot(ctx, for_write=True, serial=serial)
+        full_snap = full_snapshot(ctx, for_write=True, serial=serial)
         state = state_mgr(ctx)
         if state is not None:
-            state.require_root(snap, "fastboot_backup_partition")
+            state.require_root(full_snap, "fastboot_backup_partition")
+
+    # 活动槽（快照可得则用；取不到就用不带后缀的名，绝不编造）。
+    slot = _active_slot(full_snap, base)
+    if canonical:
+        local_path = _canonical_backup_path(ctx, serial, partition, slot)
+        os.makedirs(os.path.dirname(local_path), exist_ok=True)
 
     remote = f"/dev/block/by-name/{partition}"
     res = ctx.transport.pull(serial, remote, local_path, timeout_ms=None)
@@ -514,8 +549,19 @@ def fastboot_backup_partition(params: Dict[str, Any], ctx: Any) -> Dict[str, Any
         )
     sha = _sha256_file(local_path)
     size = os.path.getsize(local_path)
-    mark_backup(ctx, serial, partition, sha256=sha, size=size, source=local_path, mode="block_pull")
-    return {"partition": partition, "localPath": local_path, "sha256": sha, "size": size, "mode": mode}
+    slots_same = mark_backup(
+        ctx, serial, partition, slot=slot, sha256=sha, size=size, source=local_path, mode="block_pull"
+    )
+    return {
+        "partition": partition,
+        "localPath": local_path,
+        "sha256": sha,
+        "size": size,
+        "mode": mode,
+        "slot": slot,
+        "canonical": canonical,
+        "slotsSame": slots_same,
+    }
 
 
 def fastboot_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
@@ -732,7 +778,7 @@ def _recovery_domain_screenshot(ctx: Any, serial: str, pull_local: Optional[str]
         raise MCPError(
             ErrorCode.INVALID_ARG,
             f"recovery.capture.mode 非法: {capture_mode!r}",
-            hint="配置应为 auto | skyward_capture | drm_probe（docs/CONFIG.md §2.7）",
+            hint="把 recovery.capture.mode 改成 auto、skyward_capture 或 drm_probe 后重试",
             evidence={"tool": "recovery_screenshot", "captureMode": capture_mode,
                       "allowed": ["auto", "skyward_capture", "drm_probe"]},
             level="L0",
@@ -1050,7 +1096,7 @@ def _validate_boot_image(path: str) -> None:
         raise MCPError(
             ErrorCode.BOOT_IMAGE_INVALID,
             f"镜像过小（{size} 字节），不可能含 AVB 页脚",
-            hint="§11.4 定位：检查打包器；boot 镜像需 AVB footer + gzip newc",
+            hint="这个文件连 AVB 页脚的空间都不够，不是完整 boot 镜像；换一份原始 boot.img，或从厂商 ROM 重新提取 boot 分区镜像",
             evidence={"size": size, "path": path},
             level="L2",
             actionable="blocker",
@@ -1059,7 +1105,7 @@ def _validate_boot_image(path: str) -> None:
         raise MCPError(
             ErrorCode.BOOT_IMAGE_INVALID,
             "头部 magic 非 ANDROID!（A4.3）",
-            hint="检查打包器；stock boot 需 AVB footer",
+            hint="头部 8 字节不是 ANDROID!，这不是 boot.img 格式；换一份原始 boot.img，或从厂商 ROM 重新提取 boot 分区（不要传 zip/OTA 包）",
             evidence={"magic": data[:8]},
             level="L2",
             actionable="blocker",
@@ -1069,7 +1115,7 @@ def _validate_boot_image(path: str) -> None:
         raise MCPError(
             ErrorCode.BOOT_IMAGE_INVALID,
             "末尾 64 字节起始 4 字节非 AVBf（A4.2）",
-            hint="检查打包器；AVB 页脚缺失",
+            hint="末尾 64 字节不是 AVBf（AVB 页脚缺失），这份镜像没有 AVB 校验信息；换一份带 AVB 页脚的原始 boot.img",
             evidence={"footerMagic": footer[:8]},
             level="L2",
             actionable="blocker",
@@ -1081,7 +1127,7 @@ def _validate_boot_image(path: str) -> None:
         raise MCPError(
             ErrorCode.BOOT_IMAGE_INVALID,
             f"image_size({image_size}) != vbmeta_offset({vbmeta_offset})（A4.4）",
-            hint="§11.4 +12/+20/+28；旧偏移 +8/+16/+24 在 img_size=0 时断言恒真（G20）",
+            hint="页脚里 image_size 与 vbmeta_offset 不一致，打包器的页脚布局不对；重新打包 boot 镜像，或换厂商原始 boot.img",
             evidence={"image_size": image_size, "vbmeta_offset": vbmeta_offset, "vbmeta_size": vbmeta_size},
             level="L2",
             actionable="blocker",
@@ -1090,7 +1136,7 @@ def _validate_boot_image(path: str) -> None:
         raise MCPError(
             ErrorCode.BOOT_IMAGE_INVALID,
             f"vbmeta 超出文件（offset+size={vbmeta_offset + vbmeta_size} > {size}）（A4.4）",
-            hint="检查打包器；vbmeta 位置/大小非法",
+            hint="页脚指向的 vbmeta 超出文件范围，页脚数据不可信；换一份完整的原始 boot.img",
             evidence={"vbmeta_offset": vbmeta_offset, "vbmeta_size": vbmeta_size, "size": size},
             level="L2",
             actionable="blocker",
@@ -1099,7 +1145,7 @@ def _validate_boot_image(path: str) -> None:
         raise MCPError(
             ErrorCode.BOOT_IMAGE_INVALID,
             "vbmeta 头部 magic 非 AVB0（A4.4）",
-            hint="检查打包器；AVB vbmeta 缺失",
+            hint="vbmeta 段开头不是 AVB0，vbmeta 缺失或镜像被裁切；换一份完整的原始 boot.img",
             evidence={"vbmetaMagic": data[vbmeta_offset:vbmeta_offset + 4]},
             level="L2",
             actionable="blocker",

@@ -1,8 +1,21 @@
 """files 工具族（§2.3）：files_push / files_pull / files_ls / files_stat / files_checksum。
 
 所有设备端路径（除 files_pull 的取证读）必须命中 `security.path_whitelist`（§8 闸二），否则 PATH_DENIED。
+三个只读工具（files_ls / files_stat / files_checksum）另走 `check_path_readonly`，
+即 `path_whitelist` ∪ `readonly_path_whitelist`（默认放行 `/sys/kernel/debug/**`）；
+files_push **不变**，写入仍只认 `path_whitelist` —— 放行 debugfs 读不会连带开放 debugfs 写。
 `/data` 写需 `require_data_writable`（§5.5 影子写入：先 is_mount_point，再写探针）。
 files_push 为 L2（dry-run √ + 确认令牌）；其余只读 L0。
+
+**debugfs 挂载语义（四个只读工具都适用）**：
+Android 态默认**不挂载** debugfs，`/sys/kernel/debug/**` 读不到是正常态 —— 读不到就如实报
+UNSUPPORTED / 读失败，绝不编造内容。四个只读工具读前都会调
+`check_dangerous_debugfs_read`，命中 `security.dangerous_debugfs_read_paths` 前缀即 UNSUPPORTED
+（真机实测：读 `/sys/kernel/debug/ipa/ip4_rt`、`ip4_rt_hw`、`ip6_rt_hw` 会触发内核崩机重启，
+不是读失败；同目录 `ip4_flt` / `ip4_flt_hw` 安全）。
+
+**禁止用 `unshare -m` 去挂载 debugfs**：本机 toybox 的 `unshare` 不隔离 mount namespace，
+mount 会变成**全局挂载**，后续 `umount` 可能连带卸掉系统原有挂载（破坏设备态）。
 """
 
 from __future__ import annotations
@@ -284,7 +297,7 @@ def files_push(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         raise MCPError(
             ErrorCode.BUSINESS_FAILURE,
             f"目标目录创建失败（exit={res.exit_code}）",
-            hint="检查路径是否可建（F6：/data/local/tmp 需先建）",
+            hint="检查 remotePath 所在目录能否创建；system 态 /data/local/tmp 需先建（mkdir -p）",
             evidence={"remotePath": remote_path, "stderr": res.stderr[:256]},
             level="L0",
             actionable="retryable",
@@ -317,6 +330,10 @@ def files_push(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
 def files_pull(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     remote_path = arg_str(params, "remotePath", required=True)
     local_path = arg_str(params, "localPath", required=True)
+    policy = policy_engine(ctx)
+    if policy is not None:
+        # 取证读豁免白名单，但仍须挡 debugfs 危险读路径（读即内核重启）。
+        policy.check_dangerous_debugfs_read(remote_path)
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
     res = ctx.transport.pull(serial, remote_path, local_path, timeout_ms=None)
@@ -338,7 +355,9 @@ def files_ls(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     recursive = arg_bool(params, "recursive", False)
     policy = policy_engine(ctx)
     if policy is not None:
-        policy.check_path(remote_path)
+        # 危险读防护优先于白名单：命中即 UNSUPPORTED，不依赖白名单是否覆盖。
+        policy.check_dangerous_debugfs_read(remote_path)
+        policy.check_path_readonly(remote_path)
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
     remote = remote_tmp_path(base, ".adm_files_ls.sh")
@@ -373,7 +392,8 @@ def files_stat(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     remote_path = arg_str(params, "remotePath", required=True)
     policy = policy_engine(ctx)
     if policy is not None:
-        policy.check_path(remote_path)
+        policy.check_dangerous_debugfs_read(remote_path)
+        policy.check_path_readonly(remote_path)
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
     remote = remote_tmp_path(base, ".adm_files_stat.sh")
@@ -410,7 +430,8 @@ def files_checksum(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     algo = arg_str(params, "algo", default="sha256", choices=["sha256", "md5"])
     policy = policy_engine(ctx)
     if policy is not None:
-        policy.check_path(remote_path)
+        policy.check_dangerous_debugfs_read(remote_path)
+        policy.check_path_readonly(remote_path)
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
     serial = base["serial"]
     remote = remote_tmp_path(base, ".adm_files_sum.sh")
@@ -422,7 +443,7 @@ def files_checksum(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         raise MCPError(
             ErrorCode.TOOL_MISSING,
             f"本域无 {algo}sum，toybox 回落也缺",
-            hint="用 §2.11 能力矩阵的替代；或 host 侧拉取后本地校验",
+            hint="本域缺 sha256sum/md5sum 且 toybox 回落也缺；改用 files_pull 拉到本机再本地算校验和",
             evidence={"algo": algo, "stdout": res.stdout[:256], "stderr": res.stderr[:256]},
             level="L0",
             actionable="retryable",

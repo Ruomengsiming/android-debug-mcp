@@ -96,7 +96,8 @@ def _path_allowed(path: str, prefixes: Sequence[str]) -> bool:
     for pref in prefixes:
         pref = str(pref)
         if pref.endswith("*"):
-            base = pref[:-1]
+            # 去掉全部尾部 *（兼容 `**` 递归通配，如 /sys/kernel/debug/**）。
+            base = pref.rstrip("*")
             if p == base or p.startswith(base):
                 return True
         elif p == pref or p.startswith(pref.rstrip("/") + "/"):
@@ -214,7 +215,7 @@ class PolicyEngine:
                 "R2",
                 message_args={"action": f"fastboot {subcommand}"},
                 level="L3",
-                hint_extra="；默认全禁；要开启需用户显式配置并自担风险（U5）",
+                hint_extra="；默认全禁（无配置开关可放行）；erase/format 请改用 fastboot_flash 刷对应分区，oem 子命令本工具不提供",
             )
 
     def check_reboot_target(self, target: Optional[str], *, allow_edl_l3: bool = True) -> str:
@@ -256,6 +257,53 @@ class PolicyEngine:
                 level="L1",
                 actionable="blocker",
             )
+
+    def check_path_readonly(self, device_path: str) -> None:
+        """只读路径白名单：`security.path_whitelist` ∪ `security.readonly_path_whitelist`。
+
+        只被 files_ls / files_stat / files_checksum 用，为放行 debugfs 等只读诊断路径。
+        写入（files_push）仍走 `check_path`，**不认** readonly_path_whitelist ——
+        加 readonly_path_whitelist 不会连带开放该目录的写入。
+        """
+        write_allowed = list(self.policy("security.path_whitelist") or [])
+        readonly_allowed = list(self.policy("security.readonly_path_whitelist") or [])
+        path = str(device_path)
+        if _path_allowed(path, write_allowed) or _path_allowed(path, readonly_allowed):
+            return
+        raise MCPError(
+            ErrorCode.PATH_DENIED,
+            f"设备路径不在白名单: {device_path}",
+            hint=_PATH_DENIED_HINT_PREFIX
+                 + ", ".join(str(p) for p in write_allowed)
+                 + "；只读通道另允许 readonly_path_whitelist: "
+                 + ", ".join(str(p) for p in readonly_allowed),
+            evidence={
+                "path": path,
+                "whitelist": list(write_allowed),
+                "readonlyWhitelist": list(readonly_allowed),
+            },
+            level="L1",
+            actionable="blocker",
+        )
+
+    def check_dangerous_debugfs_read(self, device_path: str) -> None:
+        """debugfs 危险读路径：命中 `security.dangerous_debugfs_read_paths` 任一前缀 → UNSUPPORTED。
+
+        真机实测：读 /sys/kernel/debug/ipa/ip4_rt、ip4_rt_hw、ip6_rt_hw 会触发内核崩机重启
+        （不是读失败）；同目录 ip4_flt / ip4_flt_hw 安全。默认空表 → 永不命中。
+        """
+        path = str(device_path)
+        for pref in (self.policy("security.dangerous_debugfs_read_paths") or []):
+            pref = str(pref)
+            if pref and path.startswith(pref):
+                raise MCPError(
+                    ErrorCode.UNSUPPORTED,
+                    f"该 debugfs 路径在危险读清单内，工具不读: {device_path}",
+                    hint="读取会触发内核重启（不是读失败）；安全替代是同目录 ip4_flt / ip4_flt_hw",
+                    evidence={"path": path, "matchedPrefix": pref},
+                    level="L0",
+                    actionable="blocker",
+                )
 
     def check_dmesg_args(self, args: Sequence[str]) -> None:
         """R16：dmesg -c 销毁证据。"""
@@ -399,7 +447,7 @@ class PolicyEngine:
             raise MCPError(
                 ErrorCode.NO_ROOT,
                 "su 0 id 有 PATH 怪癖，不代表无 root",
-                hint="用 su -c id / magisk su -c id（F18/G15）",
+                hint="把脚本里的 su 0 id 改成 su -c id（或 magisk su -c id）后重跑",
                 evidence={"redline": rid, "pattern": hit["pattern"]},
                 level="L0",
                 actionable="blocker",
@@ -408,7 +456,7 @@ class PolicyEngine:
             raise MCPError(
                 ErrorCode.TOOL_MISSING,
                 "本域无 /sbin，不要 exec 任何 /sbin/*",
-                hint="用 ifconfig + /proc/net/*（F2/G2）",
+                hint="把脚本里的 exec /sbin/* 改成直接调命令（本域无 /sbin）；网络状态改用 ifconfig + /proc/net/*",
                 evidence={"redline": rid, "pattern": hit["pattern"]},
                 level="L0",
                 actionable="blocker",
@@ -417,7 +465,7 @@ class PolicyEngine:
             raise MCPError(
                 ErrorCode.SCRIPT_SYNTAX,
                 "toybox grep 默认 ERE，\\| 被当字面量",
-                hint="一律用 -E（G11/F13）",
+                hint="把 grep 的 \\| 改成 | 并加 -E，例如 grep -E \"a|b\"",
                 evidence={"redline": rid, "pattern": hit["pattern"]},
                 level="L0",
                 actionable="blocker",
@@ -596,7 +644,7 @@ class PolicyEngine:
             raise MCPError(
                 ErrorCode.LEVEL_UPGRADE_REQUIRED,
                 "审批级不足：本操作为 L3，需二次人工确认 + 整分区备份",
-                hint="按 §1.3.1 升级审批；L3 不可经配置文件关闭",
+                hint="传 secondConfirm=true 并先做整分区备份（edl_backup_full）再重试；L3 无配置开关可关",
                 evidence={"tool": tool, "would_run": plan, "level": "L3"},
                 level="L3",
                 actionable="needs_backup",

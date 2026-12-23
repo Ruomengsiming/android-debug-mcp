@@ -225,7 +225,7 @@ def logs_dmesg(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         raise MCPError(
             ErrorCode.NO_ROOT,
             f"dmesg 不可读（exit={res.exit_code}）",
-            hint="非 root 系统侧 dmesg 属能力缺失（U3），切 root 域取证（本机 rootLevel=magisk）",
+            hint="改用 root 域（magisk su）读 dmesg；非 root 系统下 dmesg 读不到属能力缺失，不是故障",
             evidence={"exitCode": res.exit_code, "stderr": res.stderr[:256]},
             level="L0",
             actionable="blocker",

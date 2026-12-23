@@ -20,7 +20,7 @@
   `state.probe.require_known`、`transport.shell_hard_cap_ms`、`security.deny_rm_rf_root`、
   `state.probe.sideload` —— 这些键在 `config.py` 的 `_NOT_MODIFIABLE` 集合中，`set_policy` 拒绝修改。
 
-## 2. 键参考（全部 57 个键）
+## 2. 键参考（全部 60 个键）
 
 ### 2.1 主机工具路径（§4.5）
 
@@ -72,6 +72,9 @@
 | `security.confirm_pm_clear` | `true` | 是 | `pm clear` 需确认（默认必须） |
 | `security.deny_rm_rf_root` | `true` | 否 | **必须 true**：拒绝 `rm -rf /` |
 | `security.path_whitelist` | `[/data/local/tmp, /sdcard, /tmp, /data/misc/*, /data/adb/*]` | 是 | 设备路径白名单前缀 |
+| `security.readonly_path_whitelist` | `[/sys/kernel/debug/**]` | 是 | 只读路径白名单（仅 `files_ls`/`files_stat`/`files_checksum` 命中；`files_push` **不**走此表，写入仍只认 `path_whitelist`，故不会连带开放 debugfs 写入）。Android 态默认不挂载 debugfs，读不到就如实报 `UNSUPPORTED`/读失败，绝不编造 |
+| `security.dangerous_debugfs_read_paths` | `[]` | 是 | debugfs 危险读路径前缀：命中即 `UNSUPPORTED`（读取会触发内核重启，不是读失败）。默认空、按机型配置。真机实测：`/sys/kernel/debug/ipa/ip4_rt`、`ip4_rt_hw`、`ip6_rt_hw` 读即内核崩机重启；同目录 `ip4_flt`/`ip4_flt_hw` 安全 |
+| `backup.dir` | `backups` | 是 | 备份规范名根目录（相对 cwd；建议配到刷机工作区）。`fastboot_backup_partition` 省略 `localPath` 时按 `<backup.dir>/<serial>/<partition>[_<slot>].img` 推导并**原地覆盖**（防堆积，每分区只留一份工具产出的快照） |
 | `security.allow_set_active` | `false` | 是 | 改活动槽（默认关，R2；L2 令牌） |
 | `security.l4_hard_switch` | `false` | 否 | **进程内硬开关**（L4 放行必要条件；**不可经配置文件开启**，仅代码/进程标志） |
 | `edl.firehose_path` | `""`（未配置） | 是 | firehose 编程器本地路径；缺失 → `EDL_UNAVAILABLE` |

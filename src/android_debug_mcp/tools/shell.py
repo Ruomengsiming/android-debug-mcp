@@ -250,7 +250,7 @@ def _read_script(ctx: Any, serial: str, remote_path: str, *, tool: str = "shell"
         raise MCPError(
             ErrorCode.INVALID_ARG,
             f"脚本不存在或不可读: {remote_path}",
-            hint="脚本已 push；检查 remotePath 是否存在（F6：落盘目录 system 态为 /data/local/tmp、recovery 态为 /tmp（tmpfs，reboot 即空））",
+            hint="脚本已 push；检查 remotePath 是否真的存在（system 态落 /data/local/tmp、recovery 态落 /tmp；/tmp 是 tmpfs，reboot 即空需重推）",
             evidence={"remotePath": remote_path, "exitCode": res.exit_code, "stderr": res.stderr[:256]},
             level="L0",
             actionable="blocker",
@@ -316,7 +316,7 @@ def shell_run(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
             raise MCPError(
                 ErrorCode.INVALID_ARG,
                 "background=true 需 outputFile（设备端落盘路径）",
-                hint="后台作业输出必须写文件（F5）",
+                hint="background=true 需传 outputFile（设备端落盘路径，后台作业输出写到该文件）",
                 level="L1",
                 actionable="blocker",
             )

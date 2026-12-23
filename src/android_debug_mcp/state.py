@@ -404,7 +404,7 @@ class StateManager:
             raise MCPError(
                 ErrorCode.STATE_UNKNOWN,
                 "状态判不出（unknown）：" + "/".join(problems),
-                hint="device_status refresh=true 后人工判断；绝不猜（§9）",
+                hint="用 device_status 传 refresh=true 重新探测，再人工判断设备态；不要猜",
                 evidence={"unknownFields": problems, "snapshot": _snapshot_summary(snapshot)},
                 level="L0",
                 actionable="blocker",
@@ -439,7 +439,7 @@ class StateManager:
             raise MCPError(
                 ErrorCode.NO_ROOT,
                 f"非 root 系统侧不可用（{tool} 需 {need}，当前 rootLevel=none）",
-                hint="切 root 域取证；非 root 系统 dmesg/pstore 属能力缺失（U3），非故障",
+                hint="改用 root 域（magisk su）取证；非 root 系统下 dmesg/pstore 读不到属能力缺失，不是故障",
                 evidence={"tool": tool, "rootLevel": level},
                 level="L0",
                 actionable="blocker",
@@ -500,7 +500,7 @@ class StateManager:
             raise MCPError(
                 ErrorCode.STATE_UNKNOWN,
                 f"槽位未交叉验证（slotTrusted=false，slot={snapshot.get('slot')}）；{tool} 拒",
-                hint="recovery 里 slot_suffix 会误导；先确认实际启动槽，再改槽（§5.3）",
+                hint="recovery 的 slot_suffix 不可信；先用 device_status 确认实际启动槽，再决定改槽",
                 evidence={"tool": tool, "slot": snapshot.get("slot"), "mode": snapshot.get("mode")},
                 level="L0",
                 actionable="blocker",
