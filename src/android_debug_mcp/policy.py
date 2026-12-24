@@ -114,6 +114,26 @@ def _plan_hash(plan: Any) -> str:
 _SCRIPT_PATTERNS: List[Any] = []
 
 
+# R16 判定：dmesg 的 -c/-C 必须是 dmesg **自身**的参数，即出现在 dmesg 与其首个
+# 重定向/管道/命令分隔符（> | ; & 换行）之间。否则 `dmesg > f && grep -c x f` 里
+# grep 的 -c 会被贪婪正则误判成 dmesg -c（真实误伤）。
+_DMESG_SEP = re.compile(r"[>|;&\n]")
+
+
+def _dmesg_has_clear(text: str) -> bool:
+    """脚本里是否存在 `dmesg` 调用且其参数含 -c/-C（清除环形缓冲区，销毁证据）。
+
+    `-c` 必须紧邻 dmesg 参数区；同行的 `grep -c`/`od -c` 等非 dmesg 参数不误判。
+    """
+    for m in re.finditer(r"\bdmesg\b", text):
+        tail = text[m.end():]
+        sep = _DMESG_SEP.search(tail)
+        prefix = tail[: sep.start()] if sep else tail
+        if re.search(r"(?:^|\s)-[A-Za-z]*[cC][A-Za-z]*(?=\s|$)", prefix):
+            return True
+    return False
+
+
 class PolicyEngine:
     """闸二 + 闸三 的唯一入口。tools/ 只调用本类，不重复实现红线/令牌逻辑。"""
 
@@ -403,8 +423,8 @@ class PolicyEngine:
         for pat in ("rmmod", "insmod", "finit_module"):
             if re.search(r"\b" + re.escape(pat) + r"\b", text):
                 hits.append({"redline": "R5", "pattern": pat})
-        # R16 dmesg -c
-        if re.search(r"dmesg\s+.*-c\b", text) or re.search(r"dmesg\s+-\w*c\w*", text):
+        # R16 dmesg -c（-c 必须是 dmesg 自身参数；同行 grep -c 等不误判）
+        if _dmesg_has_clear(text):
             hits.append({"redline": "R16", "pattern": "dmesg -c"})
         # R20 rm -rf 危险根
         for root in _DANGEROUS_RM_ROOTS:

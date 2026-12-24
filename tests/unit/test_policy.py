@@ -230,6 +230,31 @@ class TestScanScript(unittest.TestCase):
         hits = make_policy().scan_script("dmesg -c > /sdcard/d.txt")
         self.assertTrue(any(h["redline"] == "R16" for h in hits))
 
+    def test_dmesg_clear_uppercase_hit(self):
+        hits = make_policy().scan_script("dmesg -C > /sdcard/d.txt")
+        self.assertTrue(any(h["redline"] == "R16" for h in hits))
+
+    def test_dmesg_flags_then_c_hit(self):
+        hits = make_policy().scan_script("dmesg -n 5 -c")
+        self.assertTrue(any(h["redline"] == "R16" for h in hits))
+
+    def test_dmesg_redirect_safe(self):
+        hits = make_policy().scan_script("dmesg > /tmp/d.txt")
+        self.assertFalse(any(h["redline"] == "R16" for h in hits))
+
+    def test_grep_c_safe(self):
+        hits = make_policy().scan_script("grep -c foo /tmp/d.txt")
+        self.assertFalse(any(h["redline"] == "R16" for h in hits))
+
+    def test_dmesg_grep_c_same_line_not_hit(self):
+        # 回归：dmesg 的 -c 必须紧邻 dmesg 参数；同行的 grep -c 不得误判为 dmesg -c。
+        hits = make_policy().scan_script("dmesg > /tmp/d.txt && grep -c foo /tmp/d.txt")
+        self.assertFalse(any(h["redline"] == "R16" for h in hits))
+
+    def test_dmesg_grep_c_split_lines_not_hit(self):
+        hits = make_policy().scan_script("dmesg > /tmp/d.txt\ngrep -c foo /tmp/d.txt")
+        self.assertFalse(any(h["redline"] == "R16" for h in hits))
+
     def test_rm_rf_root_hit(self):
         hits = make_policy().scan_script("rm -rf /data/foo")
         self.assertTrue(any(h["redline"] == "R20" for h in hits))
