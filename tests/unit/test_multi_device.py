@@ -90,9 +90,9 @@ def _ctx(transport=None):
 
 
 class TestRegistryCount(unittest.TestCase):
-    def test_build_context_registers_56(self):
+    def test_build_context_registers_59(self):
         registry, _ctx_ = build_context()
-        self.assertEqual(len(registry.names()), 56)
+        self.assertEqual(len(registry.names()), 59)
 
     def test_device_list_present_l0(self):
         registry, _ = build_context()

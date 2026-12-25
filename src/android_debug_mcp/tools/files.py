@@ -5,7 +5,7 @@
 即 `path_whitelist` ∪ `readonly_path_whitelist`（默认放行 `/sys/kernel/debug/**`）；
 files_push **不变**，写入仍只认 `path_whitelist` —— 放行 debugfs 读不会连带开放 debugfs 写。
 `/data` 写需 `require_data_writable`（§5.5 影子写入：先 is_mount_point，再写探针）。
-files_push 为 L2（dry-run √ + 确认令牌）；其余只读 L0。
+files_push 为 L1（前置状态快照 + 路径白名单，不需确认令牌）；其余只读 L0。
 
 **debugfs 挂载语义（四个只读工具都适用）**：
 Android 态默认**不挂载** debugfs，`/sys/kernel/debug/**` 读不到是正常态 —— 读不到就如实报
@@ -141,7 +141,7 @@ def register(registry: ToolRegistry) -> None:
     registry.register(
         Tool(
             name="files_push",
-            description="推送本地文件/脚本到设备（mkdir -p 目标目录；chmod）。remotePath 必须命中 path_whitelist。默认 dry-run。",
+            description="推送本地文件/脚本到设备（mkdir -p 目标目录；chmod）。remotePath 必须命中 path_whitelist。L1：前置状态快照，不需确认令牌。",
             input_schema={
                 "type": "object",
                 "required": ["localPath", "remotePath"],
@@ -149,13 +149,16 @@ def register(registry: ToolRegistry) -> None:
                     "localPath": {"type": "string", "description": "本地文件路径"},
                     "remotePath": {"type": "string", "description": "设备端路径（白名单）"},
                     "mode": {"type": "string", "description": "octal，默认 0755（脚本）"},
-                    "confirmToken": {"type": "string", "description": "L2 确认令牌"},
+                    "confirmToken": {
+                        "type": "string",
+                        "description": "已弃用：files_push 现为 L1，不再需要令牌；仅为调用兼容保留，传入无效果",
+                    },
                     "serial": SERIAL_ARG,
                 },
                 "additionalProperties": False,
             },
             annotations=dict(ANNOT_WRITE),
-            risk_level="L2",
+            risk_level="L1",
             handler=files_push,
         )
     )
@@ -240,7 +243,6 @@ def files_push(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     local_path = arg_str(params, "localPath", required=True)
     remote_path = arg_str(params, "remotePath", required=True)
     mode = arg_str(params, "mode", default="0755")
-    confirm_token = arg_str(params, "confirmToken")
 
     if not os.path.isfile(local_path):
         raise MCPError(
@@ -277,19 +279,19 @@ def files_push(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         "mode": mode,
         "state": state_summary,
     }
-    if policy is not None:
-        decision = policy.enforce(
-            "L2", tool="files_push", plan=plan, dry_run=confirm_token is None, confirm_token=confirm_token
-        )
-        if decision.get("action") == "plan":
-            return decision["payload"]
 
-    # 闸一：/data 写需挂载可写（§5.5 影子写入）。
+    # 闸一：L1 写操作要求前置状态快照（判不出就拒）；/data 写额外要求真挂载可写（§5.5）。
+    snap = full_snapshot(ctx, for_write=True, serial=serial)
     if _under_data(remote_path):
-        snap = full_snapshot(ctx, for_write=True, serial=serial)
         state = state_mgr(ctx)
         if state is not None:
             state.require_data_writable(snap, "files_push")
+
+    # 闸三 L1：前置状态快照已备，免确认令牌。
+    if policy is not None:
+        decision = policy.enforce("L1", tool="files_push", plan=plan, dry_run=False, snapshot=snap)
+        if decision.get("action") == "plan":
+            return decision["payload"]
 
     _push_helper(ctx, serial, _FILES_PREP, remote_tmp_path(base, ".adm_files_prep.sh"))
     res = stage_push_run(ctx, serial, _FILES_PREP, ["mkdir", remote_path, mode], timeout_ms=None, base=base)

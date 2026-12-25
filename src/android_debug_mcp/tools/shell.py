@@ -87,12 +87,19 @@ fi
 
 _BG_SIGNAL = """#!/system/bin/sh
 # bg_signal.sh <pidfile> <script> <sig>
+# setsid 让后台作业自成进程组（PGID == pidfile 里的 pid）→ 杀进程组才能把 wrap 壳
+# 和它跑的用户脚本一起带走；只杀 pid 会留下孤儿脚本进程。
 pid=$(cat "$1" 2>/dev/null)
 if [ -n "$pid" ]; then
+  kill -"$3" -- -"$pid" 2>/dev/null
   kill -"$3" "$pid" 2>/dev/null
 fi
-# 按 cmdline 匹配（F26/G18）：杀所有命令行含目标脚本路径的进程，不按进程名 grep。
-pkill -"$3" -f "$2" 2>/dev/null
+# 兜底：按 cmdline 匹配（F26/G18）。本脚本 argv 里就含目标脚本路径，不先忽略同信号
+# 就会把自己也杀掉（真机实测：信号脚本 exit 143 = SIGTERM 自杀）。
+if [ "$3" != "KILL" ]; then
+  trap '' "$3" 2>/dev/null
+  pkill -"$3" -f "$2" 2>/dev/null
+fi
 if [ -n "$pid" ]; then
   kill -0 "$pid" 2>/dev/null && echo "signaled=0" || echo "signaled=1"
 else
@@ -243,7 +250,7 @@ def _resolve_as(params: Dict[str, Any], ctx: Any, serial: str, mode: str) -> str
     return as_
 
 
-def _read_script(ctx: Any, serial: str, remote_path: str, *, tool: str = "shell") -> str:
+def read_script(ctx: Any, serial: str, remote_path: str, *, tool: str = "shell") -> str:
     """读回已落盘脚本内容（只读 cat），用于闸二脚本语义扫描（§8 按脚本语义判断）。"""
     res = run_shell(ctx, serial, "cat", remote_path)
     if res.exit_code != 0 or not res.stdout.strip():
@@ -306,7 +313,7 @@ def shell_run(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     as_ = _resolve_as(params, ctx, serial, mode)
 
     # 闸二：脚本语义扫描（按脚本语义而非文件名，§8）。只读 cat，不触碰 /data 写探针。
-    content = _read_script(ctx, serial, remote_path)
+    content = read_script(ctx, serial, remote_path)
     policy = policy_engine(ctx)
     if policy is not None:
         policy.check_script(content, action="run")
@@ -478,7 +485,6 @@ def shell_interrupt(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
             level="L0",
             actionable="blocker",
         )
-    serial = job["serial"]
     policy = policy_engine(ctx)
     plan = {"tool": "shell_interrupt", "jobId": job_id, "signal": signal, "pidfile": job["pidFile"], "script": job["script"]}
     if policy is not None:
@@ -488,14 +494,32 @@ def shell_interrupt(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         )
         if decision.get("action") == "plan":
             return decision["payload"]
+    signaled = interrupt_job(ctx, job_id, signal)
+    return {"jobId": job_id, "signaled": signaled, "signal": signal}
+
+
+def interrupt_job(ctx: Any, job_id: str, signal: str = "TERM") -> bool:
+    """公共入口：给后台作业发信号（**不含**闸三审批；闸三由调用方先行 enforce）。
+
+    供 shell_interrupt 与 shell_stream_stop 复用，避免两处各写一遍信号脚本。
+    """
+    job = _JOBS.get(job_id)
+    if job is None:
+        raise MCPError(
+            ErrorCode.INVALID_ARG,
+            f"jobId 无效: {job_id}",
+            hint="用 shell_bg_start 返回的 jobId",
+            level="L0",
+            actionable="blocker",
+        )
+    serial = job["serial"]
     signal_remote = remote_tmp_path(job["base"], ".adm_bg_signal.sh")
     _push_helper(ctx, serial, _BG_SIGNAL, signal_remote)
     res = run_script_checked(
         ctx, serial, signal_remote, [job["pidFile"], job["script"], signal], timeout_ms=None,
         what="后台作业中断信号脚本",
     )
-    signaled = res.stdout.strip().endswith("signaled=1")
-    return {"jobId": job_id, "signaled": signaled, "signal": signal}
+    return res.stdout.strip().endswith("signaled=1")
 
 
 # ---- 后台作业辅助 ----

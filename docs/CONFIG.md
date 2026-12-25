@@ -29,6 +29,7 @@
 | `adb_path` | `adb`（PATH） | 是 | 主机 adb；找不到 → `TOOL_MISSING` + `hint` |
 | `fastboot_path` | `fastboot`（PATH） | 是 | 主机 fastboot；找不到 → `TOOL_MISSING` + `hint` |
 | `device.expected_serial` | `""`（不校验） | 是 | 期望 serial（空=不校验） |
+| `device.reboot_require_confirm` | `true` | 是 | 重启是否要求二次确认；`false` → 降为 L1 免令牌（仍保留前置快照） |
 
 ### 2.2 传输层与重连（§4.1）
 
@@ -112,6 +113,14 @@
 | `recovery.capture.frame_prefix` | `cap-` | 是 | 帧落盘文件名前缀（`cap-000.rgba` 起递增）。用于**检测**（stdout 是否含此前缀）与**从 capture 自报 stdout 解析实际落盘文件名与尺寸**（绝不硬编码尺寸） |
 | `recovery.capture.remote_dir` | `/tmp/.adm_sky_cap` | 是 | 帧输出目录前缀；实际目录 = `remote_dir + "_" + uuid4 前 8 位`（每次唯一，避免与旧帧冲突/覆盖）。recovery 态 `/sdcard` 未挂载、不可写，必须落 `/tmp`（tmpfs，恒可用） |
 | `recovery.capture.link_name` | `/tmp/.adm_skyward` | 是 | 设备侧软链路径：检测/执行一律经此软链调 `binary`（`ln -sf` 幂等重建，无则创建/有则覆盖；清理不删，留 `/tmp` 供复用）。**argv[0] 加固**：Skyward 某些构建的 `main.rs` 在 clap 之前按 argv[0] 分派——进程名基名命中集合 `{recovery, 7za, avbctl, resetprop, unzip, zstd}` 即绕过 clap：`recovery` 直接进服务分支（跑 UI、设面板模式→atomic commit，弄黑 recovery 界面且 clap 不执行）、其余 5 个（安装脚本用的辅助工具名）进安装脚本分支；故软链**基名必须不落该集合**（此处 `.adm_skyward`），使进程名永不被拦截；真机验证：`/tmp/.adm_skyward capture --count 1 <dir>` 正常 exit 0；软链基名命中集合 → `INVALID_ARG` |
+
+### 2.8 三通道日志增量读取（§4.8）
+
+| 键 | 默认 | 可改 | 说明 |
+|---|---|---|---|
+| `stream.read_max_lines` | `500` | 是 | `shell_stream_read` 单通道单次最多交付行数；超出部分不丢，由 `pending` 报积压 |
+| `stream.max_file_bytes` | `33554432` | 是 | 单通道落盘上限（32 MiB）；超限停止采集器并标 `truncated=cap_exceeded`（真机 logcat 数秒可写 13 MB，上限过小会让 system 通道刚起步就停） |
+| `stream.kernel_poll_sec` | `1` | 是 | 内核日志通道轮询间隔（秒） |
 
 ## 3. 示例自定义 TOML
 

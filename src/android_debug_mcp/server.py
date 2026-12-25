@@ -23,11 +23,11 @@ from android_debug_mcp.errors import ErrorCode, MCPError
 from android_debug_mcp.policy import PolicyEngine
 from android_debug_mcp.registry import ToolContext, ToolRegistry
 from android_debug_mcp.state import StateManager
-from android_debug_mcp.tools import apps, device as device_tool, edl, fastboot, files, logs, net, power, probe, recovery, shell
+from android_debug_mcp.tools import apps, device as device_tool, edl, fastboot, files, logs, net, power, probe, recovery, shell, stream
 from android_debug_mcp.transport import Transport
 
 SERVER_NAME = "android-debug-mcp"
-SERVER_VERSION = "0.2.7"
+SERVER_VERSION = "0.2.8"
 PROTOCOL_VERSION = "2025-03-26"
 
 
@@ -151,7 +151,7 @@ def build_context() -> tuple:
     policy = PolicyEngine(cfg)
     ctx = ToolContext(config=cfg, transport=transport, exec=execmod, state=state, policy=policy)
     registry = ToolRegistry()
-    for module in (device_tool, shell, files, logs, apps, net, power, fastboot, recovery, edl, probe):
+    for module in (device_tool, shell, files, logs, apps, net, power, fastboot, recovery, edl, probe, stream):
         module.register(registry)
     return registry, ctx
 

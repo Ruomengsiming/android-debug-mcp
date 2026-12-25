@@ -23,6 +23,17 @@ reconnect_state_reprobe = true
 # 超时 → 返回 confirmed:false（如实，绝不抛错/编造）。
 reboot_wait_timeout_ms = 120000
 
+# ---- §4.8 三通道日志增量读取（shell_stream_start / shell_stream_read / shell_stream_stop）----
+[stream]
+# 单次 shell_stream_read 每通道最多交付行数（超出 → 结果里 pending 报积压，不静默丢弃）。
+read_max_lines = 500
+# 单通道落盘上限（字节）；超限由设备侧看门狗停止该采集器并标记 truncated=cap_exceeded。
+# 32 MiB：logcat 在真机上几秒就能写满 4 MiB（实测 13 MB/数秒），上限过小会让 system 通道
+# 刚起步就被看门狗停掉；有看门狗兜底，忘记停止的流不会无限增长。
+max_file_bytes = 33554432
+# 内核日志通道轮询间隔（秒）：整表 dump + kmsg 时间戳去重。
+kernel_poll_sec = 1
+
 # ---- §4.2 状态判别 ----
 [state.probe]
 timeout_ms = 20000
@@ -89,6 +100,9 @@ cell = 30000
 # ---- §4.5 设备 ----
 [device]
 expected_serial = ""
+# 重启是否要求二次确认（L2 令牌）。默认 true：重启可逆但能打断刷写、可能刷成 bootloop。
+# 改为 false → 降为 L1（仍保留前置状态快照，不再要确认令牌）。
+reboot_require_confirm = true
 
 # ---- §4.6 设备侧探针（§2.10 / §2.4 recovery 截图通道）----
 [probe]

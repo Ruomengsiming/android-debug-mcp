@@ -338,7 +338,7 @@ def device_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     """显式目标 reboot（`adb reboot <target>`），源为任一 adb 可连接态（system / recovery）。
 
     target 白名单 recovery / system / bootloader（fastboot）。裸 reboot 由闸二 R2 拒；
-    显式 target → L1 确认令牌，默认 dry-run（返回 confirmToken，绝不先斩后奏）。
+    显式 target → 默认 L2 确认令牌 + dry-run（`device.reboot_require_confirm=false` 可降为 L1 免令牌）。
     wait=true（默认）：reboot 下发成功后轮询直到目标态出现并确认，返回
     {target, waitFor, confirmed, mode, elapsedMs}；超时 → confirmed:false（绝不抛错）。
     wait=false：立即返回 {target, waitFor}（不加等待字段）。
@@ -353,8 +353,10 @@ def device_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     # R2：裸/非法 target 拒（target 已 choices 限定；此处与 fastboot_reboot 共用 R2 语义）。
     if policy is not None:
         policy.check_reboot_target(target)
-    # 设备写操作（整机重启出 system）→ L2 确认令牌门：默认 dry-run 返回 confirmToken，绝不先斩后奏。
-    level = "L2"
+    # 整机重启默认仍需二次确认（可逆但能打断刷写/刷成 bootloop）；
+    # device.reboot_require_confirm=false → 降为 L1（保留前置快照，不再要令牌）。
+    require_confirm = bool(ctx.config.get_policy("device.reboot_require_confirm"))
+    level = "L2" if require_confirm else "L1"
 
     # 目标经 adb 可连接状态解析（system 态；recovery 态 adb 也可见，可 reboot 出域）。
     base = read_only_snapshot(ctx, arg_str(params, "serial"))
@@ -366,7 +368,7 @@ def device_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
             level,
             tool="device_reboot",
             plan=plan,
-            dry_run=confirm_token is None,
+            dry_run=(confirm_token is None) if require_confirm else False,
             confirm_token=confirm_token,
             snapshot=base,
             backup_done=True,

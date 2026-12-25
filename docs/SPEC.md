@@ -261,7 +261,8 @@
   `wait=true` → `{ target, waitFor, confirmed: bool, mode: <最后观察到>, elapsedMs: int }`
   （成功 `confirmed:true` + `mode=<目标态>`；**超时 → `confirmed:false`** + 最后观察态，**绝不抛错/编造**）。
 - **可能错误**：`REDLINE`（裸 reboot）、`INVALID_ARG`、`NOT_AUTHORIZED`、`DEVICE_GONE`、`MULTIPLE_DEVICES`。
-- **前置条件**：adb 可见（源 system/recovery）。**dry-run**：`√`。**审批级**：`L2`。
+- **前置条件**：adb 可见（源 system/recovery）。**dry-run**：`√`（默认 true）。**审批级**：`L2`；
+  `device.reboot_require_confirm=false` → 降为 `L1`（保留前置快照，免令牌，不再 dry-run）。
 
 ### 2.2 `shell`（脚本执行、后台作业与等待/取日志、中断）
 
@@ -311,6 +312,35 @@
 - **返回**：`{ jobId, signaled }`。
 - **可能错误**：`INVALID_ARG`、`STATE_CHANGED`。**前置条件**：`jobId` 有效。**dry-run**：`√`。
 
+#### `shell_stream_start`
+- **用途**：跑脚本时实时看日志。设备侧落盘 + 主机侧**按行游标**增量读取（**不推送、不冒充流式**）。
+  三通道：`script`（用户脚本 stdout+stderr，主体，**必选**）/ `system`（`logcat -v threadtime` follow）/
+  `kernel`（整表 dump + kmsg 时间戳去重；**绝不含 clear 参数**，R16/F29）。
+- **参数**：`remotePath`（必填）、`args`（`?`）、`channels`（`?`，缺省三通道全开，**必须含 `script`**）、
+  `confirmToken`（`?`）、`serial`（`?`）。
+- **返回**：`{ streamId, serial, mode, channels: {通道→{available, file, jobId?, reason, detail?}},
+  cursor, maxLinesPerRead, maxFileBytes }`。通道不可用**必须**给 `reason`
+  （`WRONG_MODE`/`NO_LOGCAT`/`NO_DMESG`/`NO_ROOT`），绝不用空 `lines` 冒充「没有日志」。
+- **可能错误**：`INVALID_ARG`（未知通道 / 缺 `script`）、`SCRIPT_SYNTAX`（闸二按脚本语义扫描）、
+  `DEVICE_GONE`、`NO_ROOT`（仅 kernel 通道，**降级上报而非失败**：脚本/系统通道照常）。
+- **前置条件**：脚本已 push；`kernel` 需 root（recovery 域天然 root）。**dry-run**：`√`（默认 true）。
+
+#### `shell_stream_read`
+- **用途**：增量读取日志通道。**L0 只读**，调用方可自由循环轮询（不需确认令牌）。
+- **参数**：`streamId`（必填）、`channels`（`?`，缺省全部）、`maxLines`（`?`，clamp 到 `stream.read_max_lines`）。
+- **返回**：`{ streamId, channels: {通道→{available, lines, cursor, total, pending, alive, state,
+  stopped, bytes, exitCode}} }`；不可用通道 `{available:false, reason, lines:[]}`。
+- **游标语义**：游标 = 已交付的**完整行数**（设备侧 `wc -l` 只数 `\n`，末尾半行不计入 →
+  游标天然落在整行处，不切半行、不受 UTF-8 多字节影响）。超出 `maxLines` 的部分**不丢**，
+  由 `pending` 报积压。**可能错误**：`INVALID_ARG`（streamId 无效）、`DEVICE_GONE`。
+- **前置条件**：`streamId` 有效（登记表随进程生命周期，server 重启即失效）。**dry-run**：`—`。
+
+#### `shell_stream_stop`
+- **用途**：停止流并上报每通道剩余未读行数（**只探 `TOTAL`，不推进游标** → 调用方再 `read` 一次收尾）。
+- **参数**：`streamId`（必填）、`reason`（`?`）、`confirmToken`（`?`）。
+- **返回**：`{ streamId, channels: {通道→{stopped, reason, pending}} }`。
+- **可能错误**：`INVALID_ARG`、`DEVICE_GONE`。**前置条件**：`streamId` 有效。**dry-run**：`√`。
+
 ### 2.3 `files`（push/pull/ls/stat/校验和；路径受白名单约束）
 
 > 所有设备端路径必须命中 `security.path_whitelist`（§8 闸二），否则 `PATH_DENIED`。
@@ -320,8 +350,8 @@
 - **参数**：`localPath`（必填）、`remotePath`（必填，白名单）、`mode`（octal，`?`，默认 `0755` 若为脚本）。
 - **返回**：`{ remotePath, bytes, sha256 }`。
 - **可能错误**：`PATH_DENIED`、`DATA_NOT_WRITABLE`、`DEVICE_GONE`、`TOOL_MISSING`。
-- **前置条件**：目标目录存在或可建；`/data` 写需挂载可写（§5.5）。
-- **dry-run**：`√`。
+- **前置条件**：目标目录存在或可建；`/data` 写需挂载可写（§5.5）；L1 要求前置状态快照。
+- **审批级**：`L1`（前置状态快照 + 路径白名单，**不需确认令牌**）。**dry-run**：无（L1 直接执行，不回显计划）。
 
 #### `files_pull`
 - **用途**：拉取设备文件到本地（取证）。
@@ -915,6 +945,9 @@
 | `transport.poll_interval_ms` | `2000` | 是 | 后台作业文件轮询间隔 |
 | `transport.poll_max_wait_ms` | `3600000` | 是 | 后台作业最长等待（默认 1 h） |
 | `transport.reconnect_state_reprobe` | `true` | 否 | **必须 true**：重连成功后**重新判别状态**（§6.3） |
+| `stream.read_max_lines` | `500` | 是 | `shell_stream_read` 单通道单次最多交付行数；超出部分不丢，由 `pending` 报积压 |
+| `stream.max_file_bytes` | `33554432` | 是 | 单通道落盘上限（32 MiB）；超限停止采集器并标 `truncated=cap_exceeded` |
+| `stream.kernel_poll_sec` | `1` | 是 | 内核日志通道轮询间隔（秒） |
 
 ### 4.2 状态判别
 
@@ -964,6 +997,7 @@
 | `adb_path` | `adb`（PATH） | 是 | 主机 adb；找不到 → `TOOL_MISSING` + `hint` |
 | `fastboot_path` | `fastboot`（PATH） | 是 | 主机 fastboot；找不到 → `TOOL_MISSING` + `hint` |
 | `device.expected_serial` | `""`（不校验） | 是 | 期望 serial（空=不校验） |
+| `device.reboot_require_confirm` | `true` | 是 | 重启是否要求二次确认；`false` → 降为 L1 免令牌（仍保留前置快照） |
 
 ---
 
