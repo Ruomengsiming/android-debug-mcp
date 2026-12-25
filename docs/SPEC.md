@@ -349,8 +349,10 @@
 - **用途**：推送本地文件/脚本到设备（`mkdir -p` 目标目录；`chmod`）。
 - **参数**：`localPath`（必填）、`remotePath`（必填，白名单）、`mode`（octal，`?`，默认 `0755` 若为脚本）。
 - **返回**：`{ remotePath, bytes, sha256 }`。
-- **可能错误**：`PATH_DENIED`、`DATA_NOT_WRITABLE`、`DEVICE_GONE`、`TOOL_MISSING`。
+- **可能错误**：`PATH_DENIED`、`DATA_NOT_MOUNTED`、`DATA_NOT_WRITABLE`、`DEVICE_GONE`、`TOOL_MISSING`。
 - **前置条件**：目标目录存在或可建；`/data` 写需挂载可写（§5.5）；L1 要求前置状态快照。
+  `/data` 写**强制重探**（不复用快照缓存）：挂载/解密可在写前瞬间变化，缓存会拿到旧判定，
+  造成「已解密仍拒」与「未挂载却放行」两类误判；非 `/data` 写（`/tmp` 等）仍走缓存。
 - **审批级**：`L1`（前置状态快照 + 路径白名单，**不需确认令牌**）。**dry-run**：无（L1 直接执行，不回显计划）。
 
 #### `files_pull`

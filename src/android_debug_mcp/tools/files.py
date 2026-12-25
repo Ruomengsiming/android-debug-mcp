@@ -281,7 +281,10 @@ def files_push(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     }
 
     # 闸一：L1 写操作要求前置状态快照（判不出就拒）；/data 写额外要求真挂载可写（§5.5）。
-    snap = full_snapshot(ctx, for_write=True, serial=serial)
+    # /data 写强制重探（refresh）：挂载/解密可在写前瞬间变化，StateManager 缓存（refresh_stale_ms）
+    # 会拿到挂载前的旧判定，造成「已解密仍拒」与「未挂载却放行」两类误判；重探保证判据如实。
+    # 非 /data 写（/tmp 等）无挂载门限，仍走缓存，不额外消耗探针往返。
+    snap = full_snapshot(ctx, for_write=True, refresh=_under_data(remote_path), serial=serial)
     if _under_data(remote_path):
         state = state_mgr(ctx)
         if state is not None:
