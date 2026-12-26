@@ -1,8 +1,9 @@
-"""device 工具族（§2.1）：device_status / device_list / device_props / device_partitions / device_mounts / device_serial_check / device_reboot。
+"""device 工具族（§2.1）：device_status / device_list / device_props / device_partitions / device_mounts / device_serial_check / device_reboot / device_adb_server_restart。
 
 全部 L0 只读（device_mounts / recovery_mounts / device_status / device_list / device_props /
 device_partitions / device_serial_check）；readOnlyHint=true。只读探测（getprop / /proc / mountinfo），
 不触发 /data 写探针。device_reboot 为 L2 写操作（显式 target + 确认令牌，可选等待目标态）。
+device_adb_server_restart 为 L2 写操作（kill-server 全局副作用 + 确认令牌），用于 adb server 半死自愈。
 """
 
 from __future__ import annotations
@@ -160,6 +161,25 @@ def register(registry: ToolRegistry) -> None:
             annotations=dict(ANNOT_WRITE),
             risk_level="L2",
             handler=device_reboot,
+        )
+    )
+    registry.register(
+        Tool(
+            name="device_adb_server_restart",
+            description="重启主机侧 adb server（kill-server → start-server）并重新枚举设备。"
+                        "用于「Windows 设备管理器仍显示设备、但 adb devices 列不出」的 adb server 半死场景。"
+                        "全局副作用：kill-server 会断开所有 adb 客户端（其它终端 / IDE / scrcpy）→ "
+                        "L2 确认令牌，默认 dry-run。",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "confirmToken": {"type": "string", "description": "L2 确认令牌（先 dry-run 获取）"},
+                },
+                "additionalProperties": False,
+            },
+            annotations=dict(ANNOT_WRITE),
+            risk_level="L2",
+            handler=device_adb_server_restart,
         )
     )
     registry.register(
@@ -400,6 +420,60 @@ def device_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         "mode": last_mode,
         "elapsedMs": elapsed_ms,
     }
+
+
+def device_adb_server_restart(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
+    """重启主机侧 adb server（kill-server → start-server）并重新枚举设备。
+
+    用于「Windows 设备管理器仍显示设备、但 adb devices 列不出」的 adb server 半死场景：
+    设备管理器看到的是 USB 枚举层的设备节点，adb devices 走的是 adb server（5037）的
+    transport 表——两者是两层。设备在位而 adb 列不出 = adb server 半死。
+    全局副作用：kill-server 会断开**所有** adb 客户端（其它终端 / IDE / scrcpy）→
+    L2 确认令牌 + 默认 dry-run（无 confirmToken 时只回显计划、零执行）。
+    """
+    confirm_token = arg_str(params, "confirmToken")
+    policy = policy_engine(ctx)
+    plan = {"tool": "device_adb_server_restart", "ops": ["kill-server", "start-server"]}
+    if policy is not None:
+        decision = policy.enforce(
+            "L2",
+            tool="device_adb_server_restart",
+            plan=plan,
+            dry_run=confirm_token is None,
+            confirm_token=confirm_token,
+        )
+        if decision.get("action") == "plan":
+            return decision["payload"]
+
+    def _view(res: Any) -> Dict[str, Any]:
+        return {
+            "exitCode": res.exit_code,
+            "stdout": (res.stdout or "")[:512],
+            "stderr": (res.stderr or "")[:512],
+        }
+
+    res = ctx.transport.restart_adb_server()
+    kill, start = res["kill"], res["start"]
+    if kill.exit_code != 0:
+        raise MCPError(
+            ErrorCode.BUSINESS_FAILURE,
+            f"adb kill-server 失败（exit={kill.exit_code}）",
+            hint="确认 adb 可执行且无其它进程占用 5037；可重试",
+            evidence={"kill": _view(kill)},
+            level="L2",
+            actionable="retryable",
+        )
+    if start.exit_code != 0:
+        raise MCPError(
+            ErrorCode.BUSINESS_FAILURE,
+            f"adb start-server 失败（exit={start.exit_code}）",
+            hint="确认 5037 端口未被占用；必要时手动 adb start-server",
+            evidence={"kill": _view(kill), "start": _view(start)},
+            level="L2",
+            actionable="retryable",
+        )
+    inventory = ctx.transport.device_inventory()
+    return {"restarted": True, "kill": _view(kill), "start": _view(start), **inventory}
 
 
 def recovery_mounts(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:

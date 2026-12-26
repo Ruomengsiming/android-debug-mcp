@@ -173,7 +173,7 @@ class TestStreamRegister(StreamCase):
         registry, _ = build_context()
         for name in ("shell_stream_start", "shell_stream_read", "shell_stream_stop"):
             self.assertIsNotNone(registry.get(name), name)
-        self.assertEqual(len(registry.names()), 59)
+        self.assertEqual(len(registry.names()), 60)
 
     def test_levels_and_annotations(self):
         registry, _ = build_context()

@@ -264,6 +264,22 @@
 - **前置条件**：adb 可见（源 system/recovery）。**dry-run**：`√`（默认 true）。**审批级**：`L2`；
   `device.reboot_require_confirm=false` → 降为 `L1`（保留前置快照，免令牌，不再 dry-run）。
 
+#### `device_adb_server_restart`
+- **用途**：重启主机侧 **adb server**（`adb kill-server` → `adb start-server`）并重新枚举设备。
+  用于「Windows 设备管理器（USB 枚举层）仍显示设备、但 `adb devices` 列不出」的 **adb server 半死**场景
+  ——设备在位而 adb transport 表丢失/卡住，不是设备掉了。
+- **参数**：`confirmToken`（string，`?`，L2 确认令牌，先 dry-run 获取）。
+- **返回**：`{ restarted: true, kill: {exitCode, stdout, stderr}, start: {...},
+  devices, connectableCount, targetSerial, ambiguous }`（重启后重新枚举）。
+- **可能错误**：`TOOL_MISSING`（主机无 adb）、`NOT_AUTHORIZED`（坏令牌）、
+  `BUSINESS_FAILURE`（kill-server / start-server 非 0，带退出码证据）。
+- **前置条件**：无。**dry-run**：`√`（默认 true；无令牌只回显计划、**零副作用**）。**审批级**：`L2`。
+- **安全**：`kill-server` 会断开**所有** adb 客户端（其它终端 / IDE / scrcpy）→ 全局副作用，必须显式确认；
+  工具**绝不自动触发**（区别于传输层的只读重连）。
+
+> **诊断增强（C）**：`DEVICE_GONE` / `TRANSPORT_RETRY_EXCEEDED` 的 `hint` 会提示——若 Windows 设备管理器
+> 仍显示设备而 `adb devices` 列不出，多半是 adb server 半死，用本工具重启后再试。
+
 ### 2.2 `shell`（脚本执行、后台作业与等待/取日志、中断）
 
 > 工程约束：设备侧命令**一律脚本落盘**（`stage`→`push`→`run`），绝不内联拼 shell 字符串（F1）。

@@ -59,7 +59,7 @@ jobs:
           mv android-debug-mcp* "${{ matrix.artifact }}${{ matrix.suffix }}"
 
       # 冒烟：initialize + tools/list 握手，证明自包含（data/ 加载成功、协议层可用）。
-      # tools/list 数量必须与 src/android_debug_mcp/server.py 注册的工具数一致（当前 59）。
+      # tools/list 数量必须与 src/android_debug_mcp/server.py 注册的工具数一致（当前 60）。
       - name: Smoke initialize handshake
         shell: python
         run: |
@@ -76,7 +76,7 @@ jobs:
           p.stdin.write(json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})+"\n"); p.stdin.flush()
           r2 = json.loads(q.get(timeout=90))
           n = len(r2["result"]["tools"])
-          assert n == 59, f"tools count {n}"
+          assert n == 60, f"tools count {n}"
           p.stdin.close(); p.terminate(); p.wait(timeout=20)
           print(f"OK {os.path.basename(exe)} initialize+tools/list({n})")
 

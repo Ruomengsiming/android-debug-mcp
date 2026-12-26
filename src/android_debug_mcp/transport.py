@@ -21,6 +21,13 @@ _CONNECTABLE_STATES = ("device", "recovery")
 # adb devices 状态 → §5.2 mode（device→system、recovery→recovery、fastboot→fastboot、其余→unknown）。
 _MODE_BY_STATE = {"device": "system", "recovery": "recovery", "fastboot": "fastboot"}
 
+# C 诊断：Windows 设备管理器（USB 枚举层）仍见设备、adb devices 却列不出 → 多半是 adb server 半死
+# （5037 的 transport 表丢失/卡住），不是设备掉了。附在 DEVICE_GONE / RETRY_EXCEEDED 的 hint 末尾。
+_SERVER_WEDGE_HINT = (
+    "；若 Windows 设备管理器仍显示设备而 adb devices 列不出 → 多半是 adb server 半死："
+    "用 device_adb_server_restart（L2，需确认）重启 adb server 后再试"
+)
+
 
 def mode_from_state(state: Any) -> str:
     """adb 传输状态 → §5.2 mode；未知状态 → unknown（绝不猜）。"""
@@ -104,6 +111,18 @@ class Transport:
     def run_adb(self, args: Sequence[str], *, timeout_ms: Optional[int] = None) -> execmod.ExecResult:
         """主机侧 adb 参数数组调用（shell=False），供 tools/ 做只读/推送/拉取。"""
         return self._run_adb(args, timeout_ms=timeout_ms)
+
+    def restart_adb_server(self) -> Dict[str, Any]:
+        """重启主机侧 adb server（kill-server → start-server）。
+
+        全局副作用：kill-server 会断开**所有** adb 客户端连接（其它终端 / IDE / scrcpy）。
+        因此只由 device_adb_server_restart（L2 确认令牌）调用，绝不自动触发。
+        返回 {"kill": ExecResult, "start": ExecResult}；退出码由调用方判定（不在此重试）。
+        """
+        timeout_ms = int(self.policy("transport.adb_connect_timeout_ms"))
+        kill = self._run_adb(["kill-server"], timeout_ms=timeout_ms)
+        start = self._run_adb(["start-server"], timeout_ms=timeout_ms)
+        return {"kill": kill, "start": start}
 
     def push(self, serial: str, local: str, remote: str, *, timeout_ms: Optional[int] = None) -> execmod.ExecResult:
         adb = self._resolve_adb()
@@ -328,7 +347,7 @@ class Transport:
         raise MCPError(
             ErrorCode.TRANSPORT_RETRY_EXCEEDED,
             f"adb 传输层 {executed} 次尝试耗尽（{elapsed_ms / 1000.0:.1f}s），最后一步：{last_error or '未知'}",
-            hint="检查 USB 线与授权；adb server version 是否匹配；设备是否离线/未解锁",
+            hint="检查 USB 线与授权；adb server version 是否匹配；设备是否离线/未解锁" + _SERVER_WEDGE_HINT,
             evidence={
                 "attempts": executed,
                 "elapsed_ms": elapsed_ms,
@@ -351,14 +370,14 @@ class Transport:
         evidence: Dict[str, Any] = {"attempts": attempts, "history": history}
         if serial:
             message = f"指定的序列号 {serial} 不在 adb devices -l（未连接/离线/未授权）"
-            hint = "先 device_list 查看在场设备与状态；确认该序列号已连接且非 offline/unauthorized"
+            hint = "先 device_list 查看在场设备与状态；确认该序列号已连接且非 offline/unauthorized" + _SERVER_WEDGE_HINT
             evidence["serial"] = serial
             evidence["seen"] = list(seen or [])
             return MCPError(ErrorCode.DEVICE_GONE, message, hint=hint, evidence=evidence, level="L0", actionable="retryable")
         return MCPError(
             ErrorCode.DEVICE_GONE,
             f"设备不可达/已消失（尝试 {attempts} 次后仍未枚举到可连接设备）",
-            hint="检查 USB 连接与授权；如设备 offline/unauthorized 请先处理授权",
+            hint="检查 USB 连接与授权；如设备 offline/unauthorized 请先处理授权" + _SERVER_WEDGE_HINT,
             evidence=evidence,
             level="L0",
             actionable="retryable",
