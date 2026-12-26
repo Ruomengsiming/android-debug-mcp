@@ -27,7 +27,7 @@ from android_debug_mcp.tools import apps, device as device_tool, edl, fastboot, 
 from android_debug_mcp.transport import Transport
 
 SERVER_NAME = "android-debug-mcp"
-SERVER_VERSION = "0.2.8"
+SERVER_VERSION = "0.2.9"
 PROTOCOL_VERSION = "2025-03-26"
 
 
