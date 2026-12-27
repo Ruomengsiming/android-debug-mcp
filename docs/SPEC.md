@@ -656,7 +656,7 @@
 - **参数**：`target`（enum，`recovery`/`system`/`bootloader`/`edl`，必填）、
   `wait`（boolean，默认 `true`：reboot 下发成功后等目标态出现并确认；`false`=立即返回 `{target, waitFor}`）、
   `timeoutMs`（integer，等目标态总超时；默认 `transport.reboot_wait_timeout_ms`（120000））、
-  `confirmToken`（`?`，`recovery`/`system`/`edl` 需确认）、`secondConfirm`（`?`，`target=edl` 二次人工确认）。
+  `confirmToken`（`?`，**L2 确认令牌**，默认 dry-run：无令牌只回计划、不下发）、`secondConfirm`（`?`，`target=edl` 另需二次人工确认（**L3**））。
 - **返回**：`wait=false` → `{ target, waitFor: "recovery"|"system"|"fastboot"|"edl" }`；
   `wait=true` → `{ target, waitFor, confirmed: bool, mode: <最后观察到>, elapsedMs: int }`
   （成功 `confirmed:true` + `mode=<目标态>`；**超时 → `confirmed:false`** + 最后观察态，**绝不抛错/编造**）。
@@ -1803,7 +1803,9 @@ IPA ioctl 子命令 6/7 参数（本移植的猜测）；`IFLA_RMNET_MUX_ID` 取
 并按 §1.2 设计原则 6 / §12 的「未验证」泛化规则处理。**工具总数**：原 43 个 + `edl` 族 7 个 +
 **`recovery_screenshot`（system/recovery 域只读截图，Phase 2 已实现）** + **`device_list`（多设备枚举，L0，本次新增）**
 + **`recovery_input`（recovery 域触摸注入，L2，Phase 2 已实现）**
-= **53 个**（以源码实际注册为准）。
+= 53 个（v0.2.1 时点）；v0.2.2–v0.2.10 又新增 7 个（`device_reboot`、`fastboot_backup_partition`、
+`recovery_mounts`、`shell_stream_start`/`shell_stream_read`/`shell_stream_stop`、`device_adb_server_restart`）
+= **60 个**（以源码实际注册为准）。
 读者只看本文件即可安装、使用、判断「什么情况下它应当拒绝」。
 
 

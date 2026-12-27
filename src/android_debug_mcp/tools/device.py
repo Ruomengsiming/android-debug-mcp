@@ -9,7 +9,7 @@ device_adb_server_restart 为 L2 写操作（kill-server 全局副作用 + 确�
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ..errors import ErrorCode, MCPError
 from ..registry import Tool, ToolRegistry
@@ -22,6 +22,8 @@ from ._common import (
     arg_int,
     arg_str,
     command_output,
+    fastboot_domain_error,
+    fastboot_snapshot,
     policy_engine,
     read_only_snapshot,
     reboot_wait_timeout_ms,
@@ -214,7 +216,14 @@ def device_status(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     if refresh or detail:
         state = state_mgr(ctx)
         if state is not None:
-            return state.snapshot(serial, refresh=refresh, detail=detail)
+            try:
+                return state.snapshot(serial, refresh=refresh, detail=detail)
+            except MCPError as exc:
+                # 快照路径同 read_only_snapshot：仅在 fastboot 快照的设备 → WRONG_MODE（域错误）。
+                mapped = fastboot_domain_error(ctx, exc, serial)
+                if mapped is exc:
+                    raise
+                raise mapped from exc
     return _compact_status(read_only_snapshot(ctx, serial))
 
 
@@ -284,8 +293,9 @@ def device_partitions(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     try:
         base = read_only_snapshot(ctx, serial)
     except MCPError as exc:
-        if exc.code == ErrorCode.DEVICE_GONE:
-            return _fastboot_partitions(ctx)
+        # adb 侧拿不到（含「仅在 fastboot 快照」的 WRONG_MODE 域错误）→ fastboot 域枚举分区。
+        if exc.code in (ErrorCode.DEVICE_GONE, ErrorCode.WRONG_MODE):
+            return _fastboot_partitions(ctx, serial)
         raise
     serial = base["serial"]
     res = run_shell(ctx, serial, "cat", "/proc/partitions")
@@ -599,13 +609,18 @@ def _parse_mountinfo(text: str) -> List[Dict[str, Any]]:
     return mounts
 
 
-def _fastboot_partitions(ctx: Any) -> Dict[str, Any]:
-    """fastboot 域（adb 不可见）：用 fastboot getvar partition-type 枚举白名单分区。"""
+def _fastboot_partitions(ctx: Any, serial: Optional[str] = None) -> Dict[str, Any]:
+    """fastboot 域（adb 不可见）：用 fastboot getvar partition-type 枚举白名单分区。
+
+    目标经 fastboot_snapshot 解析（多台未指定 → MULTIPLE_DEVICES，绝不硬选）并一律 `-s` 透传。
+    """
+    base = fastboot_snapshot(ctx, serial)
+    target = base["serial"]
     fb = host_tool(ctx, "fastboot_path")
     execmod = ctx.exec
     out: List[Dict[str, Any]] = []
     for name in _FASTBOOT_PARTITIONS:
-        res = execmod.run_host([fb, "getvar", f"partition-type:{name}"], timeout_ms=15000)
+        res = execmod.run_host([fb, "-s", target, "getvar", f"partition-type:{name}"], timeout_ms=15000)
         value = command_output(res).strip()
         if value and not value.lower().startswith(("error", "warning", "not found")):
             out.append({"name": name, "size": 0, "slot": "unknown", "type": value})

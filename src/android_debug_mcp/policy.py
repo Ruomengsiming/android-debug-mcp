@@ -567,7 +567,8 @@ class PolicyEngine:
         """闸三分级审批。返回 {"action":"execute"} 或 {"action":"plan","payload":...}；
         不满足时抛 MCPError（CONFIRMATION_REQUIRED / NOT_AUTHORIZED / BACKUP_REQUIRED /
         LEVEL_UPGRADE_REQUIRED / STATE_UNKNOWN / NOT_AUTHORIZED）。
-        ``require_token``：L1 敏感分区写也走闸三确认令牌（默认 False=立即执行，用于重启类）。
+        ``require_token``：L1 也走闸三确认令牌（默认 False=立即执行；重启类契约是 L2 令牌门，
+        在工具层把级升到 L2，不经此参数）。
         """
         level = self.effective_level(level, partition=partition)
         if level == "L0":

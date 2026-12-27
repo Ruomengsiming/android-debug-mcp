@@ -908,28 +908,28 @@ class TestSkywardCapture(unittest.TestCase):
             fastboot._skyward_screenshot(ctx, "S1", None, None)
         self.assertEqual(cm.exception.code, ErrorCode.UNSUPPORTED)
 
-    def test_mkdir_failure_device_gone(self):
+    def test_mkdir_failure_business(self):
         t = self._full_transport(run_results=[ExecResult(0, "", ""),
                                               ExecResult(1, "", "No such file or directory")])
         ctx = make_ctx(transport=t)
         with self.assertRaises(MCPError) as cm:
             fastboot._skyward_screenshot(ctx, "S1", None, None)
-        self.assertEqual(cm.exception.code, ErrorCode.DEVICE_GONE)
+        self.assertEqual(cm.exception.code, ErrorCode.BUSINESS_FAILURE)
 
-    def test_link_failure_device_gone(self):
-        """软链 `ln -sf` 失败 → DEVICE_GONE（不冒险经原 binary 跑 capture，避免弄黑界面）。"""
+    def test_link_failure_business(self):
+        """软链 `ln -sf` 失败 → BUSINESS_FAILURE（设备在场但操作失败，不是设备掉线）。"""
         t = self._full_transport(run_results=[ExecResult(1, "", "ln: permission denied")])
         ctx = make_ctx(transport=t)
         with self.assertRaises(MCPError) as cm:
             fastboot._skyward_screenshot(ctx, "S1", None, None)
-        self.assertEqual(cm.exception.code, ErrorCode.DEVICE_GONE)
+        self.assertEqual(cm.exception.code, ErrorCode.BUSINESS_FAILURE)
 
-    def test_pull_failure_device_gone(self):
+    def test_pull_failure_business(self):
         t = self._full_transport(pull_results=[ExecResult(1, "", "cannot stat remote path")])
         ctx = make_ctx(transport=t)
         with self.assertRaises(MCPError) as cm:
             fastboot._skyward_screenshot(ctx, "S1", None, None)
-        self.assertEqual(cm.exception.code, ErrorCode.DEVICE_GONE)
+        self.assertEqual(cm.exception.code, ErrorCode.BUSINESS_FAILURE)
 
     def test_cleanup_failure_only_records(self):
         """清理失败仅记录 remoteCleanupOk=false，不把成功结果改成错误。"""

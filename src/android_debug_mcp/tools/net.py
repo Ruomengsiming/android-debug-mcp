@@ -283,7 +283,11 @@ def net_interfaces(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
                 "txDropped": _to_int(parts[7]),
             }
         )
-    return {"interfaces": interfaces}
+    return {
+        "interfaces": interfaces,
+        # 脚本已执行（exit 0）但列表为空 = 真无数据（如无 /sys/class/net），如实标注。
+        **({"note": "真无数据：脚本已执行但未发现网络接口"} if not interfaces else {}),
+    }
 
 
 def net_routes(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
@@ -319,7 +323,11 @@ def net_routes(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
                 if iface and parsed["iface"] != iface:
                     continue
                 routes.append(parsed)
-    return {"routes": routes}
+    return {
+        "routes": routes,
+        # 脚本已执行（exit 0）但列表为空 = 真无数据（如无路由表），如实标注。
+        **({"note": "真无数据：脚本已执行但未发现路由"} if not routes else {}),
+    }
 
 
 def net_dns(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
@@ -351,7 +359,11 @@ def net_dns(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
             parts = line.split()
             if len(parts) >= 2:
                 servers.append(parts[1])
-    return {"servers": servers, "systemProps": props}
+    return {
+        "servers": servers, "systemProps": props,
+        # 脚本已执行（exit 0）但 servers/props 全空 = 真无数据，如实标注。
+        **({"note": "真无数据：脚本已执行但未发现 DNS 配置"} if not servers and not props else {}),
+    }
 
 
 def net_verify(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
@@ -490,12 +502,12 @@ def net_capture_stop(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     res = ctx.transport.pull(serial, cap["remoteFile"], pull_local, timeout_ms=None)
     if res.exit_code != 0:
         raise MCPError(
-            ErrorCode.DEVICE_GONE,
-            "抓包文件拉取失败",
-            hint="检查设备可达性与 remoteFile",
+            ErrorCode.BUSINESS_FAILURE,
+            f"抓包文件拉取失败（设备在场，pull 未成功）: {cap['remoteFile']}",
+            hint="检查设备可达性与 remoteFile 是否已产出",
             evidence={"remote": cap["remoteFile"], "stderr": res.stderr[:256]},
             level="L0",
-            actionable="retryable",
+            actionable="blocker",
         )
     return {"captureId": capture_id, "localPath": pull_local, "bytes": info.get("bytes", 0)}
 

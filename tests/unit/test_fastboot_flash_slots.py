@@ -159,7 +159,7 @@ class TestSlotsResolution(unittest.TestCase):
             self.assertEqual(out["slots"], "active")
             self.assertEqual(out["targets"], ["userdata"])
             self.assertEqual(out["slot"], "")
-            self.assertEqual(exec_.flash_calls, [["fastboot", "flash", "userdata", img]])
+            self.assertEqual(exec_.flash_calls, [["fastboot", "-s", _SN, "flash", "userdata", img]])
             self.assertEqual(out["flashed"], ["userdata"])
             self.assertFalse(out["partial"])
         finally:
@@ -173,7 +173,7 @@ class TestSlotsResolution(unittest.TestCase):
             out = _exec("userdata", ctx, img, slots="a")
             self.assertEqual(out["targets"], ["userdata_a"])
             self.assertEqual(out["slot"], "_a")
-            self.assertEqual(exec_.flash_calls, [["fastboot", "flash", "userdata_a", img]])
+            self.assertEqual(exec_.flash_calls, [["fastboot", "-s", _SN, "flash", "userdata_a", img]])
         finally:
             os.unlink(img)
 
@@ -218,7 +218,7 @@ class TestSlotsResolution(unittest.TestCase):
             out = _exec("userdata", ctx, img, slots="both")
             self.assertEqual(out["targets"], ["userdata_ab"])
             self.assertEqual(out["slot"], "")
-            self.assertEqual(exec_.flash_calls, [["fastboot", "flash", "userdata_ab", img]])
+            self.assertEqual(exec_.flash_calls, [["fastboot", "-s", _SN, "flash", "userdata_ab", img]])
         finally:
             os.unlink(img)
 
@@ -232,8 +232,8 @@ class TestSlotsResolution(unittest.TestCase):
             self.assertEqual(out["targets"], ["userdata_a", "userdata_b"])
             self.assertEqual(out["slot"], "_a/_b")
             self.assertEqual(exec_.flash_calls, [
-                ["fastboot", "flash", "userdata_a", img],
-                ["fastboot", "flash", "userdata_b", img],
+                ["fastboot", "-s", _SN, "flash", "userdata_a", img],
+                ["fastboot", "-s", _SN, "flash", "userdata_b", img],
             ])
             self.assertFalse(out["partial"])
         finally:

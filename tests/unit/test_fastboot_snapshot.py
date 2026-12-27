@@ -139,18 +139,25 @@ class TestFastbootRebootInFastbootMode(unittest.TestCase):
     def test_reboot_passes_gate_in_fastboot_mode(self):
         exec_ = FakeExec()
         ctx = _ctx(exec_)
-        # 无 policy → L1 不拦；旧代码会在此前抛 DEVICE_GONE。wait=False 隔离出「闸门放行 + 命令下发」。
+        # 无 policy 引擎（测试上下文）→ 不过闸门，隔离验证快照解析；旧代码会在此前抛 DEVICE_GONE。
         result = fastboot.fastboot_reboot({"target": "recovery", "wait": False}, ctx)
         self.assertEqual(result, {"target": "recovery", "waitFor": "recovery"})
-        self.assertIn(["fastboot", "reboot", "recovery"], exec_.calls)
+        self.assertIn(["fastboot", "-s", _SN, "reboot", "recovery"], exec_.calls)
 
-    def test_reboot_passes_l1_gate_with_policy(self):
+    def test_reboot_requires_token_with_policy(self):
         exec_ = FakeExec()
         ctx = _ctx(exec_, policy=_policy())
-        # L1 重启只需 snapshot 非空（无需确认令牌）；fastboot 快照满足 → 直接执行。
-        result = fastboot.fastboot_reboot({"target": "recovery", "wait": False}, ctx)
+        # 契约：L2 确认令牌 + 默认 dry-run（live smoke 缺陷 N2 回归）——
+        # 无令牌只回计划、绝不下发；带令牌经闸三后才执行。
+        plan = fastboot.fastboot_reboot({"target": "recovery", "wait": False}, ctx)
+        self.assertFalse(plan["executed"])
+        self.assertTrue(plan["confirm_required"])
+        self.assertTrue(all("reboot" not in c for c in exec_.calls))
+        result = fastboot.fastboot_reboot(
+            {"target": "recovery", "wait": False, "confirmToken": plan["confirmToken"]}, ctx
+        )
         self.assertEqual(result, {"target": "recovery", "waitFor": "recovery"})
-        self.assertIn(["fastboot", "reboot", "recovery"], exec_.calls)
+        self.assertIn(["fastboot", "-s", _SN, "reboot", "recovery"], exec_.calls)
 
     def test_flash_uses_fastboot_snapshot(self):
         import os

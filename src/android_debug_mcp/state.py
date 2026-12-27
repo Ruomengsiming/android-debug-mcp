@@ -228,12 +228,23 @@ class StateManager:
             except OSError:
                 pass
         if result.exit_code != 0:
+            if result.exit_code in (126, 127):
+                raise MCPError(
+                    ErrorCode.TOOL_MISSING,
+                    f"缺设备端辅助脚本: 状态探针（exit={result.exit_code}，{remote} 不存在或不可执行）",
+                    hint=(
+                        "先 probe_push / 确认落盘前置：system 态脚本放 "
+                        f"{_SYSTEM_TMP}（recovery 用 /tmp）；reboot 后 /tmp 清空需重推"
+                    ),
+                    evidence={"exitCode": result.exit_code, "stderr": result.stderr[:512], "remote": remote},
+                    level="L0",
+                    actionable="blocker",
+                )
             raise MCPError(
                 ErrorCode.BUSINESS_FAILURE,
                 f"状态探针退出码 {result.exit_code}",
                 hint=(
-                    f"system 态脚本应放 {_SYSTEM_TMP}；exit 127=设备侧文件不存在（路径/目录问题），"
-                    "非可重试瞬态——先 device_props 确认设备在，再查可写目录"
+                    f"system 态脚本应放 {_SYSTEM_TMP}；确认 adb push/exec 通道正常"
                 ),
                 evidence={"exitCode": result.exit_code, "stderr": result.stderr[:512]},
                 level="L0",

@@ -10,7 +10,7 @@
 - **安全模型**：分级审批 **L0–L4**（§1.3）——非单一开关；「可能导致整机彻底失效」的擦写/刷写需额外审批。
 - **规格权威**：`docs/SPEC.md`（§2 工具清单、§3 错误码、§4 策略默认值、§5 状态矩阵、§8 三道闸、§16 真因文案）。
 
-> **当前交付**：Phase 1 + Phase 2（EDL/探针/recovery 截图）+ 多设备支持，共 **53 个工具、11 族**；
+> **当前交付**：Phase 1 + Phase 2（EDL/探针/recovery 截图）+ 多设备支持，共 **60 个工具、11 族**；
 > 交付记录见 `docs/DELIVERY.md`（含验收证据、安装、冒烟 PASS、未验证清单）。
 
 ---
@@ -74,7 +74,7 @@ python -m android_debug_mcp.server
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}
 // ← 响应
 {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},
-  "serverInfo":{"name":"android-debug-mcp","version":"0.2.1"}}}
+  "serverInfo":{"name":"android-debug-mcp","version":"0.2.10"}}}
 ```
 
 ### 第 2 步：列出工具 `tools/list`
@@ -82,7 +82,7 @@ python -m android_debug_mcp.server
 ```jsonc
 // → 请求
 {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
-// ← 响应（共 53 个工具；每项含 name/description/inputSchema/annotations/riskLevel）
+// ← 响应（共 60 个工具；每项含 name/description/inputSchema/annotations/riskLevel）
 {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"device_status",
   "description":"返回设备状态快照（§5.1），供所有工具与客户端使用；写操作闸一以此为准。",
   "inputSchema":{"type":"object","properties":{"refresh":{"type":"boolean",
@@ -119,12 +119,12 @@ python -m android_debug_mcp.server
 
 ---
 
-## 3. 工具一览（53 个 · 11 族）
+## 3. 工具一览（60 个 · 11 族）
 
 > 审批级 `L0`–`L4`（§1.3.1）。`阶段`列：**P1**=真实实现；**P2**=Phase 2 已实现（EDL/探针/recovery 截图/触摸注入）。
 > 注解（`annotations`）风险判定**反向从严**：只读=readOnlyHint=true；写=destructiveHint=true。
 
-### 3.1 device 族（5）
+### 3.1 device 族（8）
 
 | 工具 | 审批级 | 阶段 | 说明 |
 |---|---|---|---|
@@ -133,8 +133,11 @@ python -m android_debug_mcp.server
 | `device_partitions` | L0 | P1 | 枚举分区表（`/proc/partitions`；fastboot 域走 `getvar`） |
 | `device_mounts` | L0 | P1 | 解析 `/proc/self/mountinfo`，`is_mount_point` 查询 |
 | `device_serial_check` | L0 | P1 | 校验 serial 与 `device.expected_serial` 一致 |
+| `device_list` | L0 | P1 | `adb devices -l` 枚举全部设备（含 offline/unauthorized），多设备歧义提示（`targetSerial`/`ambiguous`） |
+| `device_reboot` | L2 | P1 | 显式目标 reboot（`adb reboot <target>`，禁裸 reboot；`wait`+`timeoutMs` 目标态确认） |
+| `device_adb_server_restart` | L2 | P1 | 重启主机 adb server（kill-server→start-server）并重新枚举（adb 半死自愈） |
 
-### 3.2 shell 族（5）
+### 3.2 shell 族（8）
 
 | 工具 | 审批级 | 阶段 | 说明 |
 |---|---|---|---|
@@ -143,12 +146,15 @@ python -m android_debug_mcp.server
 | `shell_bg_wait` | L0 | P1 | 等待后台作业，轮询文件增长 |
 | `shell_bg_logs` | L0 | P1 | 取后台作业当前输出 |
 | `shell_interrupt` | L2 | P1 | 中断/取消后台作业（按 cmdline 匹配） |
+| `shell_stream_start` | L2 | P1 | 三通道日志流（script/system/kernel）：设备侧落盘 + 主机行游标增量读取 |
+| `shell_stream_read` | L0 | P1 | 增量读取流（按行游标，可循环轮询） |
+| `shell_stream_stop` | L2 | P1 | 停止流并上报剩余未读行数（不推进游标） |
 
 ### 3.3 files 族（5）
 
 | 工具 | 审批级 | 阶段 | 说明 |
 |---|---|---|---|
-| `files_push` | L2 | P1 | 推送文件/脚本（`mkdir -p`+`chmod`；路径必须命中白名单） |
+| `files_push` | L1 | P1 | 推送文件/脚本（`mkdir -p`+`chmod`；路径必须命中白名单；前置状态快照，不需确认令牌） |
 | `files_pull` | L0 | P1 | 拉取设备文件（取证） |
 | `files_ls` | L0 | P1 | 列目录 |
 | `files_stat` | L0 | P1 | stat 单文件/目录 |
@@ -193,7 +199,7 @@ python -m android_debug_mcp.server
 | `power_thermal` | L0 | P1 | 温度（thermal_zone*） |
 | `power_sample` | L1 | P1 | CPU/内存采样（可后台） |
 
-### 3.8 fastboot 族（5）
+### 3.8 fastboot 族（6）
 
 > fastboot 态下 `adb devices -l` 不枚举设备（独立 USB 协议），故 fastboot 工具族的目标序列号
 > 一律经 `fastboot devices` 解析（`flash`/`reboot`/`set_active` 已接入），不走 adb 轻量快照。
@@ -203,16 +209,18 @@ python -m android_debug_mcp.server
 | `fastboot_devices` | L0 | P1 | `fastboot devices` |
 | `fastboot_getvar` | L0 | P1 | `getvar`（var 白名单） |
 | `fastboot_flash` | L2 | P1 | 刷白名单分区（boot 镜像 §11.4 校验通过否则绝不刷；引导链默认禁） |
-| `fastboot_reboot` | L1 | P1 | 显式目标 reboot（禁裸 reboot；`target=edl` 需 L3 二次审批） |
+| `fastboot_reboot` | L2 | P1 | 显式目标 reboot（禁裸 reboot；L2 确认令牌，默认 dry-run；`target=edl` 需 L3 二次审批） |
 | `fastboot_set_active` | L2 | P1 | 设置活动槽（默认禁，需 `security.allow_set_active=true`） |
+| `fastboot_backup_partition` | L0 | P1 | 分区级备份（闸三前置，会话级登记）；fastboot 态不支持读分区（仅系统态 root/三方 recovery 拉取） |
 
-### 3.9 recovery 族（3）
+### 3.9 recovery 族（4）
 
 | 工具 | 审批级 | 阶段 | 说明 |
 |---|---|---|---|
 | `recovery_sideload` | L2 | P1 | `adb sideload`（L2 + 确认令牌，默认 dry-run）；**unverified**（标准 AOSP 命令，本项目未实测） |
 | `recovery_screenshot` | L0 | P2 | recovery 域截图，通道由 `recovery.capture.mode` 配置驱动：`skyward_capture`（设备侧 `recovery` 二进制内置帧缓冲截图子命令，raw RGBA→PNG；检测/执行经 `/tmp` 软链调，软链基名不落 argv[0] 拦截集合 `{recovery, 7za, avbctl, resetprop, unzip, zstd}`；输出目录为**位置参数**形态（`<OUT>`，MIX4 0.6.1 实测；无 `--out`/flag 形态））/ `drm_probe`（drmscreen64 探针）；`auto`=探测后择优、不可用回退探针。两通道真机已验证（1080x2400） |
 | `recovery_input` | L2 | P2 | recovery 域触摸注入（`sendevent`）：`tap`/`swipe`，显示坐标 + 动态标定（轴 max/显示分辨率），dry-run 取令牌；真机已验证滚动；动作项点击未做（避免破坏性） |
+| `recovery_mounts` | L0 | P1 | recovery 域挂载查询（`/proc/self/mountinfo`，含 `/data` 是否解密挂载） |
 
 ### 3.10 edl 族（7）—— Phase 2 已实现
 
@@ -234,7 +242,7 @@ python -m android_debug_mcp.server
 | `probe_collect` | L1 | P2 | 运行探针采集 |
 | `probe_status` | L0 | P2 | 探针/工具就绪自检 |
 
-**分级汇总**：L0=31、L1=5、L2=13、L3=1、L4=3（共 53）。**全部真实实现**（Phase 2：edl 7 + probe 3 + recovery_screenshot 1 + recovery_input 1）；无 `NOT_IMPLEMENTED`。
+**分级汇总**：L0=34、L1=5、L2=17、L3=1、L4=3（共 60）。**全部真实实现**（Phase 2：edl 7 + probe 3 + recovery_screenshot 1 + recovery_input 1）；无 `NOT_IMPLEMENTED`。
 
 ---
 
@@ -281,7 +289,7 @@ python -m android_debug_mcp.server
 | `recovery_screenshot` | **Phase 2 已实现**：`skyward_capture`（内置 capture 子命令）+ `drm_probe`（DRM 探针）双通道，`recovery.capture.mode` 配置驱动；**真机已验证**（1080x2400，证据 `probes/skyward_capture_findings.md`） |
 | `recovery_input` | **Phase 2 已实现**：`sendevent` 触摸注入（L2）；**真机已验证**滚动；动作项点击未做 |
 | `recovery_sideload` | 实现（L2 + 确认令牌，默认 dry-run）——但 **unverified** |
-| 其余 44 个 | 真实实现 |
+| 其余 47 个 | 真实实现 |
 
 > **诚实声明（未真机验证项）**：
 > - `recovery_sideload`：标准 AOSP 命令，**本项目未实测**，标 **unverified**；首次使用请自行确认包与设备。
@@ -322,7 +330,7 @@ $env:ADM_CONFIG_PATH = "<REPO_ROOT>\src\android_debug_mcp\data\defaults.toml"   
 
 ## 8. 测试
 
-- **单元测试**（315 个）：`python -m unittest discover -s tests/unit`（无 pytest，零第三方依赖）。
+- **单元测试**（505 个）：`python -m unittest discover -s tests/unit`（无 pytest，零第三方依赖）。
 - **集成测试**（真机只读）：`python -m unittest discover -s tests/integration`；
   检测到设备才跑，否则 `skip`（不是失败）；只做只读 `device_status`/`device_props`，**不碰写工具**。
 - **错误码/故障排查**：见 `docs/TROUBLESHOOTING.md`。

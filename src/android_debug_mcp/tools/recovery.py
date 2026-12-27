@@ -292,7 +292,20 @@ def recovery_input(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         )
 
     # 闸一：域门控（mode=recovery）；serial 缺省按 resolve_serial（多台未指定 → MULTIPLE_DEVICES）。
-    base = require_mode_readonly(ctx, ("recovery",), "recovery_input", serial_arg)
+    try:
+        base = require_mode_readonly(ctx, ("recovery",), "recovery_input", serial_arg)
+    except MCPError as exc:
+        if exc.code == ErrorCode.DEVICE_GONE:
+            # 与 recovery_mounts/recovery_screenshot 同风格：设备不在 adb 域 → WRONG_MODE（域错误）。
+            raise MCPError(
+                ErrorCode.WRONG_MODE,
+                "设备不在 adb 域（可能处于 fastboot/edl 或未连接），无法注入触摸",
+                hint="确认设备 adb 可见且处于 recovery；system 域请用 adb shell input 或其它注入通道；fastboot/edl 域不支持本工具",
+                evidence={"tool": "recovery_input", "transportError": exc.code.value, "detail": exc.message},
+                level="L0",
+                actionable="retryable",
+            ) from exc
+        raise
     serial = base["serial"]
     mode = base.get("mode")
 

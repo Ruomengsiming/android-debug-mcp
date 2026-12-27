@@ -4,7 +4,8 @@
 - 数据写设备端文件（脚本 stdout 仅输出计数行），前台必须拉回文件解析，绝不解析 stdout。
 - system 态 remote 路径 = /data/local/tmp（不硬编码 /tmp，MIX4 实机根因）。
 - recovery 态 remote 路径 = /tmp（tmpfs 恒存在）。
-- pull 失败 → DEVICE_GONE 报错（不静默空返回）；脚本退出非 0 → BUSINESS_FAILURE + blocker。
+- pull 失败 → BUSINESS_FAILURE 报错（不静默空返回）；脚本退出非 0 → BUSINESS_FAILURE + blocker；
+  exit 127/126（缺脚本）→ TOOL_MISSING + blocker。
 """
 
 import os
@@ -113,17 +114,25 @@ class TestPowerSampleForeground(unittest.TestCase):
         self.assertEqual(pull_calls[0][2], "/tmp/.adm_power_sample.txt")
         self.assertEqual(len(out["samples"]), 2)
 
-    def test_pull_failure_raises_gone(self):
+    def test_pull_failure_raises_business(self):
         t = FakeTransport(pull_bytes=SAMPLE_TEXT, pull_results=[ExecResult(1, "", "pull err")])
         with self.assertRaises(MCPError) as cm:
             power.power_sample({"intervalMs": 500}, make_ctx(t))
-        self.assertEqual(cm.exception.code, ErrorCode.DEVICE_GONE)
+        self.assertEqual(cm.exception.code, ErrorCode.BUSINESS_FAILURE)
 
-    def test_script_exit_nonzero_raises_business(self):
-        t = FakeTransport(run_results=[ExecResult(127, "", "not found")])
+    def test_script_exit_nonzero_raises(self):
+        t = FakeTransport(run_results=[ExecResult(1, "", "err")])
         with self.assertRaises(MCPError) as cm:
             power.power_sample({"intervalMs": 500}, make_ctx(t))
         self.assertEqual(cm.exception.code, ErrorCode.BUSINESS_FAILURE)
+        self.assertEqual(cm.exception.actionable, "blocker")
+
+    def test_script_exit_127_raises_tool_missing(self):
+        """exit 127 = 缺设备端辅助脚本 → TOOL_MISSING（不是 BUSINESS_FAILURE，也不是静默空）。"""
+        t = FakeTransport(run_results=[ExecResult(127, "", "not found")])
+        with self.assertRaises(MCPError) as cm:
+            power.power_sample({"intervalMs": 500}, make_ctx(t))
+        self.assertEqual(cm.exception.code, ErrorCode.TOOL_MISSING)
         self.assertEqual(cm.exception.actionable, "blocker")
 
 

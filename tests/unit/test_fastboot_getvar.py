@@ -60,11 +60,12 @@ class TestFastbootGetvarSerial(unittest.TestCase):
         tool = registry.get("fastboot_getvar")
         self.assertIn("serial", tool.input_schema["properties"])
 
-    def test_no_serial_argv_without_dash_s(self):
+    def test_no_serial_single_device_auto_selects_dash_s(self):
         e = FakeExec()
         fastboot.fastboot_getvar({"var": "current-slot"}, _ctx(e))
         # 先 fastboot devices 确认在场（快失败，避免无设备时 getvar 阻塞到超时），再 getvar。
-        self.assertEqual(e.calls, [["fastboot", "devices"], ["fastboot", "getvar", "current-slot"]])
+        # 单台自动选中并 `-s` 透传（多设备确定性：目标永远显式落在 argv 里）。
+        self.assertEqual(e.calls, [["fastboot", "devices"], ["fastboot", "-s", "SN123", "getvar", "current-slot"]])
 
     def test_serial_threads_dash_s(self):
         e = FakeExec()

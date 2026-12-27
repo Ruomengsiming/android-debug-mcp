@@ -344,12 +344,12 @@ def files_pull(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     res = ctx.transport.pull(serial, remote_path, local_path, timeout_ms=None)
     if res.exit_code != 0 or not os.path.isfile(local_path):
         raise MCPError(
-            ErrorCode.DEVICE_GONE,
-            f"拉取失败: {remote_path}",
-            hint="检查 remotePath 是否存在；设备是否可达",
+            ErrorCode.BUSINESS_FAILURE,
+            f"拉取失败（设备在场，pull 未成功）: {remote_path}",
+            hint="检查 remotePath 是否存在；确认 pullLocal 目录可写",
             evidence={"remotePath": remote_path, "exitCode": res.exit_code, "stderr": res.stderr[:256]},
             level="L0",
-            actionable="retryable",
+            actionable="blocker",
         )
     digest = _sha256_file(local_path)
     return {"localPath": local_path, "bytes": os.path.getsize(local_path), "sha256": digest}

@@ -17,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from android_debug_mcp import config as configmod
+from android_debug_mcp.errors import ErrorCode, MCPError
 from android_debug_mcp.policy import PolicyEngine
 from android_debug_mcp.registry import ToolContext
 from android_debug_mcp.tools import _common, fastboot
@@ -163,6 +164,70 @@ class TestWaitForModePure(unittest.TestCase):
         self.assertEqual(mode, "unknown")
 
 
+class _Token:
+    """两段式闸门助手：先 dry-run 取令牌，再带令牌真执行（计划哈希必须一致）。"""
+
+    @staticmethod
+    def plan(ctx, params):
+        out = fastboot.fastboot_reboot(dict(params), ctx)
+        assert out.get("executed") is False, f"无令牌必须只回计划，实际: {out}"
+        return out["confirmToken"]
+
+
+class TestFastbootRebootGate(unittest.TestCase):
+    """闸三回归（live smoke 实机缺陷 N2）：无 confirmToken 绝不下发 reboot。"""
+
+    def test_no_token_returns_plan_and_never_reboots(self):
+        exec_ = FbExec(present=True)
+        ctx = ToolContext(
+            config=_wait_cfg(), transport=AdbTransport([]), exec=exec_, state=None,
+            policy=PolicyEngine(_wait_cfg()),
+        )
+        out = fastboot.fastboot_reboot({"target": "recovery", "wait": False}, ctx)
+        self.assertFalse(out["executed"])
+        self.assertTrue(out["confirm_required"])
+        self.assertTrue(out["confirmToken"])
+        self.assertEqual(out["level"], "L2")
+        self.assertTrue(all("reboot" not in c for c in exec_.calls))
+
+    def test_token_round_trip_executes(self):
+        exec_ = FbExec(present=True)
+        ctx = ToolContext(
+            config=_wait_cfg(), transport=AdbTransport([]), exec=exec_, state=None,
+            policy=PolicyEngine(_wait_cfg()),
+        )
+        token = _Token.plan(ctx, {"target": "recovery", "wait": False})
+        out = fastboot.fastboot_reboot(
+            {"target": "recovery", "wait": False, "confirmToken": token}, ctx
+        )
+        self.assertEqual(out, {"target": "recovery", "waitFor": "recovery"})
+        self.assertIn(["fastboot", "-s", _SN, "reboot", "recovery"], exec_.calls)
+
+    def test_bogus_token_not_authorized(self):
+        exec_ = FbExec(present=True)
+        ctx = ToolContext(
+            config=_wait_cfg(), transport=AdbTransport([]), exec=exec_, state=None,
+            policy=PolicyEngine(_wait_cfg()),
+        )
+        with self.assertRaises(MCPError) as cm:
+            fastboot.fastboot_reboot(
+                {"target": "recovery", "wait": False, "confirmToken": "deadbeef"}, ctx
+            )
+        self.assertEqual(cm.exception.code, ErrorCode.NOT_AUTHORIZED)
+        self.assertTrue(all("reboot" not in c for c in exec_.calls))
+
+    def test_edl_requires_second_confirm(self):
+        exec_ = FbExec(present=True)
+        ctx = ToolContext(
+            config=_wait_cfg(), transport=AdbTransport([]), exec=exec_, state=None,
+            policy=PolicyEngine(_wait_cfg()),
+        )
+        with self.assertRaises(MCPError) as cm:
+            fastboot.fastboot_reboot({"target": "edl", "wait": False}, ctx)
+        self.assertEqual(cm.exception.code, ErrorCode.LEVEL_UPGRADE_REQUIRED)
+        self.assertTrue(all("reboot" not in c for c in exec_.calls))
+
+
 class TestFastbootRebootWait(unittest.TestCase):
     """fastboot_reboot 集成：wait=true 走共享轮询助手确认目标态。"""
 
@@ -174,13 +239,14 @@ class TestFastbootRebootWait(unittest.TestCase):
             config=_wait_cfg(), transport=t, exec=exec_, state=None,
             policy=PolicyEngine(_wait_cfg()),
         )
-        out = fastboot.fastboot_reboot({"target": "system"}, ctx)
+        token = _Token.plan(ctx, {"target": "system"})
+        out = fastboot.fastboot_reboot({"target": "system", "confirmToken": token}, ctx)
         self.assertTrue(out["confirmed"])
         self.assertEqual(out["mode"], "system")
         self.assertEqual(out["waitFor"], "system")
         self.assertIsInstance(out["elapsedMs"], int)
-        # system 不带后缀（fastboot reboot 默认即 system）。
-        self.assertIn(["fastboot", "reboot"], exec_.calls)
+        # system 不带后缀（fastboot reboot 默认即 system）；目标 serial 一律 `-s` 透传。
+        self.assertIn(["fastboot", "-s", _SN, "reboot"], exec_.calls)
 
     def test_wait_false_returns_immediate(self):
         exec_ = FbExec(present=True)
@@ -188,7 +254,11 @@ class TestFastbootRebootWait(unittest.TestCase):
             config=_wait_cfg(), transport=AdbTransport([]), exec=exec_, state=None,
             policy=PolicyEngine(_wait_cfg()),
         )
-        out = fastboot.fastboot_reboot({"target": "recovery", "wait": False}, ctx)
+        # 计划哈希含 wait，两段调用须同参。
+        token = _Token.plan(ctx, {"target": "recovery", "wait": False})
+        out = fastboot.fastboot_reboot(
+            {"target": "recovery", "wait": False, "confirmToken": token}, ctx
+        )
         self.assertEqual(out, {"target": "recovery", "waitFor": "recovery"})
 
     def test_wait_timeout_reports_unconfirmed(self):
@@ -199,7 +269,8 @@ class TestFastbootRebootWait(unittest.TestCase):
             config=_wait_cfg(), transport=t, exec=exec_, state=None,
             policy=PolicyEngine(_wait_cfg()),
         )
-        out = fastboot.fastboot_reboot({"target": "system"}, ctx)
+        token = _Token.plan(ctx, {"target": "system"})
+        out = fastboot.fastboot_reboot({"target": "system", "confirmToken": token}, ctx)
         self.assertFalse(out["confirmed"])
         self.assertEqual(out["mode"], "unknown")
         self.assertEqual(out["waitFor"], "system")

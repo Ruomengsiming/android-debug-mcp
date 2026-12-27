@@ -516,12 +516,14 @@ class TestRecoveryInputSerial(unittest.TestCase):
             recovery.recovery_input({"action": "tap", "x": 540, "y": 1900}, ctx)
         self.assertEqual(cm.exception.code, ErrorCode.MULTIPLE_DEVICES)
 
-    def test_device_gone_propagates(self):
+    def test_device_gone_maps_to_wrong_mode(self):
+        """DEVICE_GONE → WRONG_MODE（域错误，与 recovery_mounts/recovery_screenshot 同风格）。"""
         t = FakeTransport(status_error=MCPError(ErrorCode.DEVICE_GONE, "设备不在场"))
         ctx = make_ctx(transport=t, policy=make_policy())
         with self.assertRaises(MCPError) as cm:
             recovery.recovery_input({"action": "tap", "x": 540, "y": 1900, "serial": "zzz"}, ctx)
-        self.assertEqual(cm.exception.code, ErrorCode.DEVICE_GONE)
+        self.assertEqual(cm.exception.code, ErrorCode.WRONG_MODE)
+        self.assertIn("recovery", cm.exception.hint)
 
 
 if __name__ == "__main__":

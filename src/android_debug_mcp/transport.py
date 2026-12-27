@@ -370,14 +370,22 @@ class Transport:
         evidence: Dict[str, Any] = {"attempts": attempts, "history": history}
         if serial:
             message = f"指定的序列号 {serial} 不在 adb devices -l（未连接/离线/未授权）"
-            hint = "先 device_list 查看在场设备与状态；确认该序列号已连接且非 offline/unauthorized" + _SERVER_WEDGE_HINT
+            hint = (
+                "先 device_list 查看在场设备与状态；确认该序列号已连接且非 offline/unauthorized；"
+                "设备可能在 fastboot/EDL 态，试 fastboot_devices / edl_detect"
+                + _SERVER_WEDGE_HINT
+            )
             evidence["serial"] = serial
             evidence["seen"] = list(seen or [])
             return MCPError(ErrorCode.DEVICE_GONE, message, hint=hint, evidence=evidence, level="L0", actionable="retryable")
         return MCPError(
             ErrorCode.DEVICE_GONE,
             f"设备不可达/已消失（尝试 {attempts} 次后仍未枚举到可连接设备）",
-            hint="检查 USB 连接与授权；如设备 offline/unauthorized 请先处理授权" + _SERVER_WEDGE_HINT,
+            hint=(
+                "检查 USB 连接与授权；如设备 offline/unauthorized 请先处理授权；"
+                "设备可能在 fastboot/EDL 态，试 fastboot_devices / edl_detect"
+                + _SERVER_WEDGE_HINT
+            ),
             evidence=evidence,
             level="L0",
             actionable="retryable",

@@ -386,12 +386,12 @@ def capture_drm_frame(
         pull = ctx.transport.pull(serial, cand["dump_path"], raw_local, timeout_ms=timeout_ms)
         if pull.exit_code != 0:
             raise MCPError(
-                ErrorCode.DEVICE_GONE,
-                "探针帧拉取失败",
-                hint="检查设备可达性与拉取路径",
+                ErrorCode.BUSINESS_FAILURE,
+                f"探针帧拉取失败（设备在场，pull 未成功）: {cand['dump_path']}",
+                hint="检查设备可达性与拉取路径；探针已 dump 但帧文件未能取回",
                 evidence={"remotePath": cand["dump_path"], "stderr": pull.stderr[:256]},
                 level="L0",
-                actionable="retryable",
+                actionable="blocker",
             )
         with open(raw_local, "rb") as handle:
             raw = handle.read()

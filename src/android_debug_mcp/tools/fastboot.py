@@ -150,7 +150,8 @@ def register(registry: ToolRegistry) -> None:
     registry.register(
         Tool(
             name="fastboot_reboot",
-            description="显式目标 reboot。禁止裸 reboot（R2）；target=edl 需 L3 二次审批。"
+            description="显式目标 reboot。禁止裸 reboot（R2）；L2 确认令牌，默认 dry-run（无令牌只回计划，绝不下发）；"
+                        "target=edl 需 L3 二次审批（secondConfirm）。"
                         "wait=true（默认）下发成功后等目标态出现并确认（confirmed/mode/elapsedMs）。",
             input_schema={
                 "type": "object",
@@ -162,14 +163,14 @@ def register(registry: ToolRegistry) -> None:
                                             "false=立即返回 {target, waitFor}（不加等待字段）"},
                     "timeoutMs": {"type": "integer",
                                   "description": "等目标态出现的总超时；默认 transport.reboot_wait_timeout_ms（120000）"},
-                    "confirmToken": {"type": "string", "description": "recovery/system/edl 需确认"},
+                    "confirmToken": {"type": "string", "description": "L2 确认令牌；默认 dry-run（无令牌只回计划）"},
                     "secondConfirm": {"type": "boolean", "description": "target=edl 需二次人工确认"},
                     "serial": SERIAL_ARG,
                 },
                 "additionalProperties": False,
             },
             annotations=dict(ANNOT_WRITE),
-            risk_level="L1",
+            risk_level="L2",
             handler=fastboot_reboot,
         )
     )
@@ -276,33 +277,13 @@ def fastboot_getvar(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
             actionable="blocker",
         )
     fb = host_tool(ctx, "fastboot_path")
-    serial = arg_str(params, "serial")
-    # 先确认设备在场：否则 `fastboot getvar` 会阻塞到超时（表现为 SHELL_TIMEOUT，
-    # 让上层误判「命令慢」）。无设备 → DEVICE_GONE 快失败。
-    listed = _fastboot_list_devices(ctx, fb)
-    if serial:
-        if not any(d["serial"] == serial for d in listed):
-            raise MCPError(
-                ErrorCode.DEVICE_GONE,
-                f"指定的序列号 {serial} 不在 fastboot 设备列表",
-                hint="先 fastboot_devices 查看；确认设备已进 fastboot/bootloader 态",
-                evidence={"serial": serial, "seen": [d["serial"] for d in listed]},
-                level="L0",
-                actionable="retryable",
-            )
-    elif not listed:
-        raise MCPError(
-            ErrorCode.DEVICE_GONE,
-            "fastboot 设备不可达（fastboot devices 无设备）",
-            hint="确认设备已进 fastboot/bootloader 态且 USB 正常；先 fastboot_devices 查看",
-            evidence={"seen": []},
-            level="L0",
-            actionable="retryable",
-        )
-    argv = [fb]
-    if serial:
-        argv += ["-s", serial]
-    argv += ["getvar", var]
+    # 先确认设备在场并解析目标（fastboot_snapshot，经 `fastboot devices` 预检）：
+    # 无设备 → DEVICE_GONE 快失败（否则 `fastboot getvar` 会阻塞到超时，表现为 SHELL_TIMEOUT，
+    # 让上层误判「命令慢」——该预检行为必须保持）；多台未指定 → MULTIPLE_DEVICES（绝不硬选）；
+    # 显式 serial / device.expected_serial / 唯一一台 → 解析出的 serial 一律 `-s` 透传。
+    base = fastboot_snapshot(ctx, arg_str(params, "serial"))
+    serial = base["serial"]
+    argv = [fb, "-s", serial, "getvar", var]
     res = ctx.exec.run_host(argv, timeout_ms=15000)
     if res.exit_code != 0:
         # 预检后设备离开 fastboot（USB 断连/自动重启）会非零退出且 stdout 为空；
@@ -554,7 +535,8 @@ def fastboot_flash(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     flashed: List[str] = []
     failed: List[Dict[str, Any]] = []
     for target_name, slot_key in zip(targets, slot_keys):
-        argv = [fb, "flash", target_name, image]
+        # 目标 serial 经 fastboot_snapshot 解析（多台未指定 → MULTIPLE_DEVICES），一律 `-s` 透传。
+        argv = [fb, "-s", serial, "flash", target_name, image]
         # 刷写是长操作：timeout_ms=None = 显式不设超时（exec.run_host 语义），非默认值。
         res = ctx.exec.run_host(argv, timeout_ms=None)
         if res.exit_code != 0:
@@ -646,7 +628,9 @@ def fastboot_backup_partition(params: Dict[str, Any], ctx: Any) -> Dict[str, Any
     try:
         base = read_only_snapshot(ctx, serial_arg)
     except MCPError as exc:
-        if exc.code == ErrorCode.DEVICE_GONE and _device_in_fastboot(ctx, serial_arg):
+        # read_only_snapshot 对「仅在 fastboot 快照」的设备报 WRONG_MODE（域错误），此处两类码都收：
+        # 都表示 adb 侧拿不到该设备，经 _device_in_fastboot 证实后给 UNSUPPORTED（fastboot 态禁读分区）。
+        if exc.code in (ErrorCode.DEVICE_GONE, ErrorCode.WRONG_MODE) and _device_in_fastboot(ctx, serial_arg):
             raise MCPError(
                 ErrorCode.UNSUPPORTED,
                 "fastboot 态不支持读/备份分区（新机型设计限制）",
@@ -677,12 +661,12 @@ def fastboot_backup_partition(params: Dict[str, Any], ctx: Any) -> Dict[str, Any
     res = ctx.transport.pull(serial, remote, local_path, timeout_ms=None)
     if res.exit_code != 0:
         raise MCPError(
-            ErrorCode.DEVICE_GONE,
-            f"拉取分区失败: {partition}",
-            hint="检查域与权限：system 需 adb root；recovery 通常可直接读",
+            ErrorCode.BUSINESS_FAILURE,
+            f"拉取分区失败: {partition}（设备在场，pull 未成功）",
+            hint="检查域与权限：system 需 adb root；recovery 通常可直接读；确认 /dev/block/by-name/ 存在该分区",
             evidence={"remotePath": remote, "localPath": local_path, "stderr": (res.stderr or "")[:256]},
             level="L0",
-            actionable="retryable",
+            actionable="blocker",
         )
     sha = _sha256_file(local_path)
     size = os.path.getsize(local_path)
@@ -717,7 +701,11 @@ def fastboot_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         timeout_ms = reboot_wait_timeout_ms(ctx)
     policy = policy_engine(ctx)
     # 闸二：裸 reboot 拒（R2）；显式 target 返回审批级（recovery/system/bootloader=L1，edl=L3）。
-    level = policy.check_reboot_target(target) if policy is not None else ("L3" if target == "edl" else "L1")
+    level = policy.check_reboot_target(target) if policy is not None else ("L3" if target == "edl" else "L2")
+    # 契约：reboot 是写操作 → L2 确认令牌 + 默认 dry-run。L1 的「立即执行」分支会让无令牌的
+    # recovery/system/bootloader 重启绕过闸三直接下发（live smoke 实机实证），故统一升 L2 走令牌门。
+    if level == "L1":
+        level = "L2"
 
     # fastboot 态 adb 不可见 → 经 fastboot devices 解析目标（否则永远「不在可连接状态」）。
     base = fastboot_snapshot(ctx, arg_str(params, "serial"))
@@ -740,7 +728,8 @@ def fastboot_reboot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
             return decision["payload"]
 
     fb = host_tool(ctx, "fastboot_path")
-    argv = [fb, "reboot"]
+    # 目标 serial 经 fastboot_snapshot 解析（多台未指定 → MULTIPLE_DEVICES），一律 `-s` 透传。
+    argv = [fb, "-s", serial, "reboot"]
     if target != "system":
         argv.append(target)
     res = ctx.exec.run_host(argv, timeout_ms=15000)
@@ -784,7 +773,8 @@ def fastboot_set_active(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         if decision.get("action") == "plan":
             return decision["payload"]
     fb = host_tool(ctx, "fastboot_path")
-    res = ctx.exec.run_host([fb, "set_active", slot], timeout_ms=15000)
+    # 目标 serial 经 fastboot_snapshot 解析（多台未指定 → MULTIPLE_DEVICES），一律 `-s` 透传。
+    res = ctx.exec.run_host([fb, "-s", serial, "set_active", slot], timeout_ms=15000)
     if res.exit_code != 0:
         raise MCPError(
             ErrorCode.BUSINESS_FAILURE,
@@ -1122,25 +1112,25 @@ def _skyward_screenshot(ctx: Any, serial: str, pull_local: Optional[str],
     # argv[0] 分派直接进服务分支/安装脚本分支、弄黑界面且 clap 不执行）。
     if not _skyward_ensure_link(ctx, serial, cfg["binary"], cfg["link_name"]):
         raise MCPError(
-            ErrorCode.DEVICE_GONE,
-            f"创建设备侧软链失败: {cfg['link_name']} -> {cfg['binary']}",
+            ErrorCode.BUSINESS_FAILURE,
+            f"创建设备侧软链失败: {cfg['link_name']} -> {cfg['binary']}（设备在场，ln -sf 未成功）",
             hint="检查 /tmp 是否可写；软链为 argv[0] 加固必需",
             evidence={"tool": "recovery_screenshot", "linkName": cfg["link_name"],
                       "binary": cfg["binary"]},
             level="L0",
-            actionable="retryable",
+            actionable="blocker",
         )
     # 每次唯一输出目录，避免与旧帧冲突/覆盖。
     out_dir = cfg["remote_dir"] + "_" + uuid.uuid4().hex[:8]
     mk = run_shell(ctx, serial, "mkdir", "-p", out_dir, timeout_ms=None)
     if mk.exit_code != 0:
         raise MCPError(
-            ErrorCode.DEVICE_GONE,
-            f"创建设备侧输出目录失败（exit={mk.exit_code}）",
+            ErrorCode.BUSINESS_FAILURE,
+            f"创建设备侧输出目录失败（exit={mk.exit_code}，设备在场，mkdir 未成功）",
             hint="检查 /tmp 是否可写；recovery 态 /sdcard 未挂载不可写",
             evidence={"tool": "recovery_screenshot", "outDir": out_dir, "stderr": mk.stderr[:256]},
             level="L0",
-            actionable="retryable",
+            actionable="blocker",
         )
     # `<OUT>` 位置参数形态（MIX4 `skyward 0.6.1` 构建实测；无 flag/`--out` 形态）。
     argv = [cfg["link_name"], cfg["subcommand"], "--count", "1", out_dir]
@@ -1176,12 +1166,12 @@ def _skyward_screenshot(ctx: Any, serial: str, pull_local: Optional[str],
         pull = ctx.transport.pull(serial, frame["remote"], raw_local, timeout_ms=None)
         if pull.exit_code != 0:
             raise MCPError(
-                ErrorCode.DEVICE_GONE,
-                "帧拉取失败",
-                hint="检查设备可达性与落盘路径",
+                ErrorCode.BUSINESS_FAILURE,
+                f"帧拉取失败（设备在场，pull 未成功）: {frame['remote']}",
+                hint="检查设备可达性与落盘路径；capture 已执行但帧文件未能取回",
                 evidence={"remote": frame["remote"], "stderr": pull.stderr[:256]},
                 level="L0",
-                actionable="retryable",
+                actionable="blocker",
             )
         with open(raw_local, "rb") as handle:
             raw = handle.read()

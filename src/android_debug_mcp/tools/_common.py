@@ -54,7 +54,26 @@ def remote_failure(
     what: str, remote: str, res: Any, *, hint: Optional[str] = None
 ) -> MCPError:
     """脚本推送/执行失败统一错误（§1.4）。exit 127/126 类（文件不存在/不可执行）
-    是环境/路径问题而非瞬态 → actionable=blocker，避免 AI 无效重试（本 bug 的教训）。"""
+    是环境/路径问题而非瞬态 → TOOL_MISSING + actionable=blocker，避免 AI 无效重试。"""
+    exit_code = getattr(res, "exit_code", None)
+    evidence = {
+        "remote": remote,
+        "exitCode": exit_code,
+        "stderr": (getattr(res, "stderr", "") or "")[:256],
+    }
+    # exit 127/126 = 设备端辅助脚本缺失或不可执行（不是业务失败、不是设备掉线）。
+    if exit_code in (126, 127):
+        return MCPError(
+            ErrorCode.TOOL_MISSING,
+            f"缺设备端辅助脚本: {what}（exit {exit_code}，{remote} 不存在或不可执行）",
+            hint=(
+                f"先 probe_push / 确认落盘前置：system 态脚本放 {_SYSTEM_TMP}（recovery 用 {_RECOVERY_TMP}）；"
+                "reboot 后 /tmp 清空需重推"
+            ),
+            evidence=evidence,
+            level="L0",
+            actionable="blocker",
+        )
     if hint is None:
         hint = (
             f"设备侧 {what} 失败；system 态脚本应放 {_SYSTEM_TMP}（recovery 用 {_RECOVERY_TMP}），"
@@ -62,13 +81,9 @@ def remote_failure(
         )
     return MCPError(
         ErrorCode.BUSINESS_FAILURE,
-        f"{what} 失败（exit {getattr(res, 'exit_code', '?')}）",
+        f"{what} 失败（exit {exit_code}）",
         hint=hint,
-        evidence={
-            "remote": remote,
-            "exitCode": getattr(res, "exit_code", None),
-            "stderr": (getattr(res, "stderr", "") or "")[:256],
-        },
+        evidence=evidence,
         level="L0",
         actionable="blocker",
     )
@@ -82,14 +97,63 @@ def policy_engine(ctx: Any) -> Any:
     return getattr(ctx, "policy", None)
 
 
+def fastboot_serials(ctx: Any) -> List[str]:
+    """best-effort 列出 fastboot 域在场序列号（`fastboot devices`）；任何失败 → []（探测绝不抛）。
+
+    仅供 adb 侧解析失败（DEVICE_GONE）时区分「设备在 fastboot 态」与「设备真不在场」，
+    复用 fastboot._fastboot_list_devices 解析（失败即报错的枚举助手，此处吞掉只作探测）。
+    """
+    try:
+        from .fastboot import _fastboot_list_devices
+
+        fb = host_tool(ctx, "fastboot_path")
+        return [d["serial"] for d in _fastboot_list_devices(ctx, fb)]
+    except Exception:
+        return []
+
+
+def fastboot_domain_error(ctx: Any, exc: MCPError, serial: Optional[str]) -> MCPError:
+    """adb 侧解析 DEVICE_GONE 但目标仅在 fastboot 快照 → WRONG_MODE（域错误），否则原样返回。
+
+    fastboot 态设备 adb 不枚举（§5.2 交叉验证），报 DEVICE_GONE 会误导排查；
+    正确语义是「设备当前在 fastboot 态」→ 用 fastboot_* 工具（WRONG_MODE，不再伪装成设备掉了）。
+    """
+    if exc.code is not ErrorCode.DEVICE_GONE:
+        return exc
+    serials = fastboot_serials(ctx)
+    target = str(serial).strip() if serial else ""
+    hit = (target in serials) if target else bool(serials)
+    if not hit:
+        return exc
+    subject = f"指定的序列号 {target}" if target else "目标设备"
+    return MCPError(
+        ErrorCode.WRONG_MODE,
+        f"{subject} 当前在 fastboot 态（adb 不可见），adb 侧工具不可用",
+        hint="用 fastboot_* 工具操作（fastboot_devices / fastboot_getvar / fastboot_flash / "
+             "fastboot_reboot / fastboot_set_active）；如需 adb 侧工具，先 fastboot_reboot "
+             "target=system 切回系统域",
+        evidence={"mode": "fastboot", "serial": target or None, "fastbootSeen": list(serials),
+                  "cause": exc.code.value},
+        level="L0",
+        actionable="retryable",
+    )
+
+
 def read_only_snapshot(ctx: Any, serial: Optional[str] = None) -> Dict[str, Any]:
     """只读状态快照：复用 transport.device_status（adb devices -l），不触发设备侧探针。
 
     只提供 serial / mode / modeEvidence 等传输层可确定字段；不保证完整 StateSnapshot，
     以避免 recovery 下 /data 写探针触碰真机（§5.5 写探针只在 /data 真挂载时执行）。
     `serial` 透传目标序列号（缺省按 resolve_serial 解析；多台未指定 → MULTIPLE_DEVICES）。
+    目标仅在 fastboot 快照时 → WRONG_MODE（域错误，见 fastboot_domain_error），不报 DEVICE_GONE。
     """
-    return ctx.transport.device_status(serial)
+    try:
+        return ctx.transport.device_status(serial)
+    except MCPError as exc:
+        mapped = fastboot_domain_error(ctx, exc, serial)
+        if mapped is exc:
+            raise
+        raise mapped from exc
 
 
 def fastboot_snapshot(ctx: Any, serial: Optional[str] = None) -> Dict[str, Any]:
@@ -102,13 +166,10 @@ def fastboot_snapshot(ctx: Any, serial: Optional[str] = None) -> Dict[str, Any]:
     `serial` 透传目标序列号（缺省按 resolve 规则：显式 > device.expected_serial > 唯一一台；
     多台未指定 → MULTIPLE_DEVICES；无 fastboot 设备/指定不在场 → DEVICE_GONE）。
     """
+    from .fastboot import _fastboot_list_devices
+
     fb = host_tool(ctx, "fastboot_path")
-    res = ctx.exec.run_host([fb, "devices"], timeout_ms=15000)
-    listed: List[Dict[str, str]] = []
-    for line in (res.stdout or "").splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
-            listed.append({"serial": parts[0], "state": parts[1]})
+    listed = _fastboot_list_devices(ctx, fb)
     target = str(serial).strip() if serial else str(ctx.config.get_policy("device.expected_serial") or "").strip()
     if target:
         chosen = next((d for d in listed if d["serial"] == target), None)
@@ -170,11 +231,18 @@ def full_snapshot(
     """完整状态快照（§5.1，含探针）。写工具闸一用；判不出就拒（§9）。
 
     `serial` 透传目标序列号（缺省按 resolve_serial 解析；多台未指定 → MULTIPLE_DEVICES）。
+    目标仅在 fastboot 快照时 → WRONG_MODE（域错误，见 fastboot_domain_error），不报 DEVICE_GONE。
     """
     state = state_mgr(ctx)
-    if state is not None:
-        return state.snapshot(serial, refresh=refresh, for_write=for_write)
-    return ctx.transport.device_status(serial)
+    try:
+        if state is not None:
+            return state.snapshot(serial, refresh=refresh, for_write=for_write)
+        return ctx.transport.device_status(serial)
+    except MCPError as exc:
+        mapped = fastboot_domain_error(ctx, exc, serial)
+        if mapped is exc:
+            raise
+        raise mapped from exc
 
 
 def run_shell(ctx: Any, serial: str, *argv: Any, timeout_ms: Optional[int] = None) -> Any:

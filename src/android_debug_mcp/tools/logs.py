@@ -222,6 +222,16 @@ def logs_dmesg(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         serial, remote, [out_path, filter_ or "-", str(tail or 0)], timeout_ms=None
     )
     if res.exit_code != 0:
+        # exit 127/126 = 辅助脚本缺失（不是 NO_ROOT），先按 TOOL_MISSING 报诚实错误。
+        if res.exit_code in (126, 127):
+            raise MCPError(
+                ErrorCode.TOOL_MISSING,
+                f"缺设备端辅助脚本: dmesg 采集脚本（exit={res.exit_code}，{remote} 不存在或不可执行）",
+                hint="先 probe_push / 确认落盘前置：system 态脚本放 /data/local/tmp（recovery 用 /tmp）；reboot 后 /tmp 清空需重推",
+                evidence={"remote": remote, "exitCode": res.exit_code, "stderr": res.stderr[:256]},
+                level="L0",
+                actionable="blocker",
+            )
         raise MCPError(
             ErrorCode.NO_ROOT,
             f"dmesg 不可读（exit={res.exit_code}）",
@@ -241,12 +251,12 @@ def logs_dmesg(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     res_pull = ctx.transport.pull(serial, out_path, pull_local, timeout_ms=None)
     if res_pull.exit_code != 0:
         raise MCPError(
-            ErrorCode.DEVICE_GONE,
-            "dmesg 拉取失败",
+            ErrorCode.BUSINESS_FAILURE,
+            f"dmesg 拉取失败（设备在场，pull 未成功）: {out_path}",
             hint="检查设备可达性与 pullLocal 可写",
             evidence={"remotePath": out_path, "stderr": res_pull.stderr[:256]},
             level="L0",
-            actionable="retryable",
+            actionable="blocker",
         )
     return {"localPath": pull_local, "bytes": bytes_, "filtered": bool(filter_)}
 
@@ -285,13 +295,23 @@ def logs_logcat(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         what="logcat 采集脚本",
     )
     if res.exit_code != 0:
+        # run_script_checked 已抛错；此处仅作防御（exit 127=缺脚本，非可重试）。
+        if res.exit_code in (126, 127):
+            raise MCPError(
+                ErrorCode.TOOL_MISSING,
+                f"缺设备端辅助脚本: logcat 采集脚本（exit={res.exit_code}）",
+                hint="先 probe_push / 确认落盘前置：system 态脚本放 /data/local/tmp",
+                evidence={"exitCode": res.exit_code, "stderr": res.stderr[:256]},
+                level="L0",
+                actionable="blocker",
+            )
         raise MCPError(
             ErrorCode.BUSINESS_FAILURE,
             f"logcat 失败（exit={res.exit_code}）",
             hint="检查 buffer 是否有效；系统域 logcat 应可读",
             evidence={"exitCode": res.exit_code, "stderr": res.stderr[:256]},
             level="L0",
-            actionable="retryable",
+            actionable="blocker",
         )
     text = _cat(ctx, serial, out_path)
     lines = _parse_logcat(text)
@@ -326,12 +346,12 @@ def logs_bugreport(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     res = ctx.transport.pull(serial, remote_zip, pull_local, timeout_ms=None)
     if res.exit_code != 0:
         raise MCPError(
-            ErrorCode.DEVICE_GONE,
-            "bugreport 拉取失败",
-            hint="检查设备可达性",
+            ErrorCode.BUSINESS_FAILURE,
+            f"bugreport 拉取失败（设备在场，pull 未成功）: {remote_zip}",
+            hint="检查设备可达性与 pullLocal 可写",
             evidence={"remote": remote_zip, "stderr": res.stderr[:256]},
             level="L0",
-            actionable="retryable",
+            actionable="blocker",
         )
     return {"localPath": pull_local, "bytes": info.get("bytes", 0)}
 
@@ -364,12 +384,12 @@ def logs_screenshot(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     res_pull = ctx.transport.pull(serial, remote_png, pull_local, timeout_ms=None)
     if res_pull.exit_code != 0:
         raise MCPError(
-            ErrorCode.DEVICE_GONE,
-            "截图拉取失败",
-            hint="检查设备可达性",
+            ErrorCode.BUSINESS_FAILURE,
+            f"截图拉取失败（设备在场，pull 未成功）: {remote_png}",
+            hint="检查设备可达性与 pullLocal 可写",
             evidence={"remote": remote_png, "stderr": res_pull.stderr[:256]},
             level="L0",
-            actionable="retryable",
+            actionable="blocker",
         )
     width, height = _png_size(pull_local)
     return {"localPath": pull_local, "bytes": os.path.getsize(pull_local), "width": width, "height": height}
@@ -415,12 +435,12 @@ def logs_screenrecord(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     res = ctx.transport.pull(serial, remote_mp4, pull_local, timeout_ms=None)
     if res.exit_code != 0:
         raise MCPError(
-            ErrorCode.DEVICE_GONE,
-            "录屏拉取失败",
-            hint="检查设备可达性",
+            ErrorCode.BUSINESS_FAILURE,
+            f"录屏拉取失败（设备在场，pull 未成功）: {remote_mp4}",
+            hint="检查设备可达性与 pullLocal 可写",
             evidence={"remote": remote_mp4, "stderr": res.stderr[:256]},
             level="L0",
-            actionable="retryable",
+            actionable="blocker",
         )
     return {"localPath": pull_local, "bytes": os.path.getsize(pull_local), "durationSec": duration}
 

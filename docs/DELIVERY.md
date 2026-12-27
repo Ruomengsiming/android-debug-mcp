@@ -10,16 +10,18 @@
 | 项 | 值 |
 |---|---|
 | 包名 | `android-debug-mcp`（`src/` 布局，可 `pip install -e .`） |
-| 版本 | 0.2.1 |
+| 版本 | 0.2.10 |
 | 运行时 | Python ≥ 3.11，**零第三方运行时依赖** |
 | 入口点 | `android-debug-mcp = android_debug_mcp.server:main` |
 | 形态 | MCP **stdio**（`initialize / tools/list / tools/call`） |
 | 域覆盖 | **四域**：system / fastboot / recovery / 9008-EDL |
 | 安全模型 | L0–L4 分级审批（非单一开关）+ 三道闸（前置条件 / 红线 / 审批） |
-| 工具数 | **53**（L0=31/L1=5/L2=13/L3=1/L4=3） |
+| 工具数 | **60**（L0=34/L1=5/L2=17/L3=1/L4=3） |
 | 错误码 | **27** 个（含 `MULTIPLE_DEVICES`，`actionable=blocker`） |
 
-### 1.1 版本变更（v0.2.1）
+### 1.1 版本变更（v0.2.1 – v0.2.10）
+
+#### v0.2.1
 
 v0.2.1 为补丁版，修两处真机实测发现的缺陷：
 
@@ -32,14 +34,69 @@ v0.2.1 为补丁版，修两处真机实测发现的缺陷：
    `StateSnapshot`；明细各有专门工具（`device_mounts`/`device_partitions`/`net_interfaces`/`net_routes`）。
    合成 100 挂载点实测 12,081B → 2,039B（-83%）。默认无 `refresh` 的轻量快照亦去 null 占位噪声。
 
+#### v0.2.2
+
+公共根因修复 + 域感知落盘：
+
+1. **`fastboot_getvar` 空值根因**：AOSP `fastboot.exe` 把 `getvar` 结果写 **stderr** → `command_output`
+   增加 stdout→stderr 回落（stdout 为空时取 stderr），空值不再是误判。
+2. **`power_sample` 前台空样本修复**：统一拉回设备端样本文件解析（不再依赖前台瞬时输出截获）。
+
+#### v0.2.3
+
+新增 `device_reboot`（显式目标 reboot；`wait`+`timeoutMs` 状态确认轮询的前身）。
+
+#### v0.2.4
+
+备份闸改会话级登记 + 分区级粒度 + 写后作废；新增 `fastboot_backup_partition`（分区级备份）。
+
+#### v0.2.5
+
+debugfs 只读通道 + 读取即崩机防护；备份防堆积规范名 + 槽位登记；hint 可读性守卫。
+
+#### v0.2.6
+
+device/fastboot reboot `wait`+`timeoutMs` 目标态确认轮询；fastboot A/B 槽位刷写（`both` 双槽备份闸、
+部分失败如实）；新增 `recovery_mounts`。
+
+#### v0.2.7
+
+红线 R16 `dmesg -c` 锚定为 `dmesg` 自身参数（不误伤同行 `grep -c`）；补 `dmesg -C` 漏判。
+
+#### v0.2.8
+
+新增 `shell_stream_start`/`shell_stream_read`/`shell_stream_stop` 三通道（script/system/kernel）
+增量读取 + 二次确认分档。
+
+#### v0.2.9
+
+`/data` 写前强制重探（快照缓存竞态）；新增 `device_adb_server_restart`（adb server 半死自愈，L2）。
+
+#### v0.2.10（本批次）
+
+1. **fastboot 多设备**：宿主 fastboot 命令一律 `-s <serial>` 透传（多台未指定→`MULTIPLE_DEVICES`，
+   单台自动选中）；fastboot 态设备的 adb 侧解析改报 `WRONG_MODE`（指向 `fastboot_*` 工具），
+   不再误报 `DEVICE_GONE`。
+2. **跨域错误形态统一**（对齐 EDL 优雅负向）：`DEVICE_GONE` 仅留「真不在场」；「在场但操作失败」
+   改 `BUSINESS_FAILURE`；缺设备端辅助脚本（exit 127/126）统一 `TOOL_MISSING`+指引 `probe_push`；
+   `recovery_input` 的 `DEVICE_GONE` 重映射为 `WRONG_MODE` 与 `recovery_mounts`/`screenshot` 对齐；
+   power/net 空结果附「真无数据」note，不再静默 `ok:true` 全空；`DEVICE_GONE` hint 追加
+   「可能在 fastboot/EDL 态」跨域提示。
+3. **安全修复**：`fastboot_reboot` 无 `confirmToken` 曾真实下发 reboot（`policy.enforce` 的 L1 分支
+   忽略 `dry_run` 直接放行）——现工具层升 L2 走令牌门，无令牌只回 dry-run 计划（`risk_level`
+   随之 L1→L2）。
+4. **新增 `tests/live/` 实机回归套件**（31 用例，L0/L1/L2 三层分层，无设备/无对应域自动 SKIP，
+   入口 `python tests/live/run_smoke.py` 或 `python -m unittest discover -s tests/live`）；
+   默认单测收集不受影响（tests/unit 505 项）。
+
 ---
 
 ## 2. 交付物清单
 
 | 类别 | 路径 | 说明 |
 |---|---|---|
-| 源码 | `src/android_debug_mcp/` | `errors/config/exec/transport/registry/server/state/policy` + `edl_transport.py`、`edl_protocol.py`、`tools/`（53 工具，11 族） |
-| 单元测试 | `tests/unit/` | 330 个，全绿（见 §4.1） |
+| 源码 | `src/android_debug_mcp/` | `errors/config/exec/transport/registry/server/state/policy` + `edl_transport.py`、`edl_protocol.py`、`tools/`（60 工具，11 族） |
+| 单元测试 | `tests/unit/` | 505 个，全绿（见 §4.1） |
 | 集成测试 | `tests/integration/test_integration_device.py` | 真机 live 断言（见 §4.2） |
 | 规格 | `docs/SPEC.md` | §2 工具清单 / §3 错误码 / §4 策略 / §5 状态矩阵 / §8 三道闸 / §16 文案 |
 | 配置说明 | `docs/CONFIG.md` | 所有可调项 |
@@ -97,7 +154,7 @@ v0.2.1 为补丁版，修两处真机实测发现的缺陷：
 `& $env:MIMO_PYTHON -m unittest discover -s tests/unit`（`-s tests/unit`，不加 `-t .`）：
 
 ```
-Ran 330 tests in 21.822s
+Ran 505 tests in 25.011s
 OK
 ```
 
@@ -112,7 +169,7 @@ OK
 `.tmp_smoke.py`（设备无关版）在真机上：
 
 - `initialize` → `serverInfo` 正确、`protocolVersion` 回显。
-- `tools/list` → 53 个工具，级别分布正确。
+- `tools/list` → 60 个工具，级别分布正确。
 - `device_list` → 动态枚举全部在线设备；多设备时 `ambiguous=true`。
 - `device_status`（无 serial，多设备）→ `MULTIPLE_DEVICES`；带 serial → 该设备快照。
 - `device_props`（serial）→ `ro.product.model` 非空。
@@ -295,7 +352,7 @@ TOOLS 53
 | 非 root system 设备 `probe_push` | **未验证** | 当前两台均 root；探针以 `/tmp` 为默认 remote |
 | 双设备并发 `shell_bg`/录屏 | **未验证** | 仅按只读组合做双设备真机验证 |
 | 探针/截图对**其他机型**的通用性 | **部分验证** | 已在 MIX4（`<serial_A>`）与 15 Ultra（`<serial_B>`）两台 recovery 真机端到端验证（同一 msm_drm/DPU 路径、通道序一致）；其它 SoC/内核仍可能不同，建议保持 `unverified` 语义以便复验 |
-| **fastboot 域多设备** | **已知限制** | `fastboot_flash/reboot/set_active` 接受 `serial` 但**不传 `-s` 给宿主 fastboot**；且 fastboot 态设备不在 `_CONNECTABLE_STATES`（`transport.py:19` 仅 `device`/`recovery`），`device_status` 对 fastboot 态设备不可解析 → 这些工具对 fastboot 态设备会 `DEVICE_GONE` 提前拦截。当前单设备 fastboot 场景可用；多 fastboot 设备需后续设计（决定 fastboot 态是否算 `device_status` 合法目标并统一 `-s` 透传） |
+| **fastboot 域多设备** | **已支持（有残留限制）** | 已支持（`-s` 透传 + 多台歧义报 `MULTIPLE_DEVICES`）；仍存限制：①`device_list` 不合并仅存在于 fastboot 枚举的设备（`hint` 已指向 `fastboot_devices`）；②真机多 fastboot 设备场景未实测（单测以 argv 捕获断言） |
 | macOS EDL 支持 | 不支持（D1） | 设计决策 |
 
 ---

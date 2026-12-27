@@ -176,7 +176,11 @@ def power_battery(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
                 volt_uv = _to_int(vol)
         if level is None and cap:
             level = _to_int(cap)
-    return {"level": level, "status": status, "health": health, "tempC": temp_c, "voltageUv": volt_uv}
+    return {
+        "level": level, "status": status, "health": health, "tempC": temp_c, "voltageUv": volt_uv,
+        # 脚本已执行（exit 0）但字段全空 = 真无数据（如无电池节点），如实标注，绝不静默假成功。
+        **({"note": "真无数据：脚本已执行但未发现电池节点"} if level is None and status is None else {}),
+    }
 
 
 def power_thermal(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
@@ -191,7 +195,11 @@ def power_thermal(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         if len(parts) < 2:
             continue
         zones.append({"name": parts[0], "tempC": _to_int(parts[1]) / 1000.0})
-    return {"zones": zones}
+    return {
+        "zones": zones,
+        # 脚本已执行（exit 0）但 zones 为空 = 真无数据（如无 thermal_zone），如实标注。
+        **({"note": "真无数据：脚本已执行但未发现 thermal_zone"} if not zones else {}),
+    }
 
 
 def power_sample(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
@@ -235,12 +243,12 @@ def _pull_sample_output(ctx, serial, remote_out, pull_local):
     res = ctx.transport.pull(serial, remote_out, pull_local, timeout_ms=None)
     if res.exit_code != 0:
         raise MCPError(
-            ErrorCode.DEVICE_GONE,
-            "采样输出拉取失败",
-            hint="检查设备可达性",
+            ErrorCode.BUSINESS_FAILURE,
+            f"采样输出拉取失败（设备在场，pull 未成功）: {remote_out}",
+            hint="检查设备可达性与 pullLocal 可写",
             evidence={"remote": remote_out, "stderr": res.stderr[:256]},
             level="L0",
-            actionable="retryable",
+            actionable="blocker",
         )
     return pull_local
 
