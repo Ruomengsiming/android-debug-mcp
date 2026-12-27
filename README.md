@@ -330,7 +330,7 @@ $env:ADM_CONFIG_PATH = "<REPO_ROOT>\src\android_debug_mcp\data\defaults.toml"   
 
 ## 8. 测试
 
-- **单元测试**（505 个）：`python -m unittest discover -s tests/unit`（无 pytest，零第三方依赖）。
+- **单元测试**（509 个）：`python -m unittest discover -s tests/unit`（无 pytest，零第三方依赖）。
 - **集成测试**（真机只读）：`python -m unittest discover -s tests/integration`；
   检测到设备才跑，否则 `skip`（不是失败）；只做只读 `device_status`/`device_props`，**不碰写工具**。
 - **错误码/故障排查**：见 `docs/TROUBLESHOOTING.md`。

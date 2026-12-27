@@ -87,7 +87,7 @@ device/fastboot reboot `wait`+`timeoutMs` 目标态确认轮询；fastboot A/B �
    随之 L1→L2）。
 4. **新增 `tests/live/` 实机回归套件**（31 用例，L0/L1/L2 三层分层，无设备/无对应域自动 SKIP，
    入口 `python tests/live/run_smoke.py` 或 `python -m unittest discover -s tests/live`）；
-   默认单测收集不受影响（tests/unit 505 项）。
+   默认单测收集不受影响（单测数量见 §4.1）。
 
 #### v0.2.11
 
@@ -118,7 +118,7 @@ device/fastboot reboot `wait`+`timeoutMs` 目标态确认轮询；fastboot A/B �
 | 截图证据 | `probes/color_mix4.png`、`probes/color_15ultra.png` | MIX4（1080×2400）与 15 Ultra（1440×3200）recovery 截图，颜色与真机一致 |
 | 颜色验证脚本 | `probes/color_test.py`、`probes/color_sample.py` | 双机颜色编码实证（走真实工具链 + 像素采样） |
 | 交付文档 | 本文档 | — |
-| 单文件可执行 | `android-debug-mcp.spec`、`.github/workflows/pyinstaller.yml` | 规格 §1.1 三平台单文件；Windows x64 本机构建并冒烟验证（`initialize` + `tools/list`=53，自包含），macOS/Linux 由 CI runner 构建（tag `v*` 触发附 Release） |
+| 单文件可执行 | `android-debug-mcp.spec`、`.github/workflows/pyinstaller.yml` | 规格 §1.1 三平台单文件；Windows x64 本机构建并冒烟验证（`initialize` + `tools/list`=60，自包含），macOS/Linux 由 CI runner 构建（tag `v*` 触发附 Release） |
 
 ---
 
@@ -162,7 +162,7 @@ device/fastboot reboot `wait`+`timeoutMs` 目标态确认轮询；fastboot A/B �
 `& $env:MIMO_PYTHON -m unittest discover -s tests/unit`（`-s tests/unit`，不加 `-t .`）：
 
 ```
-Ran 505 tests in 25.011s
+Ran 509 tests in 21.463s
 OK
 ```
 
@@ -182,7 +182,7 @@ OK
 - `device_status`（无 serial，多设备）→ `MULTIPLE_DEVICES`；带 serial → 该设备快照。
 - `device_props`（serial）→ `ro.product.model` 非空。
 - `probe_push`（L1 闸门：dry-run 取令牌 → 执行到 `/tmp`）。
-- `recovery_screenshot`（recovery 设备，serial）→ `drm_probe` 通道、1080x2400、PNG 落盘。
+- `recovery_screenshot`（recovery 设备，serial）→ 按 `recovery.capture.mode` 自动选通道（本机实测 `skyward_capture`；DRM 探针通道备选）、1080x2400、PNG 落盘。
 - `recovery_input`（recovery 设备，serial，L2 闸门：仅 dry-run 校验 `confirm_required=true` + `would_run.scale`，冒烟内**不执行注入**，避免驱动 UI）。
 - `probe_status` → 探针 `present`。
 - `edl_detect` → `EDL_UNAVAILABLE`（无 9008 设备，优雅降级）。
@@ -194,19 +194,28 @@ OK
 ### 4.4 冒烟输出摘要
 
 ```
-[PASS] initialize serverInfo | {'name': 'android-debug-mcp', 'version': '0.2.0'}
+[PASS] initialize serverInfo | {'name': 'android-debug-mcp', 'version': '0.2.11'}
 [PASS] initialize protocolVersion
-[PASS] tools/list count | count=53 expected=53
-[PASS] tools/list levels | {'L2': 13, 'L0': 31, 'L3': 1, 'L4': 3, 'L1': 5}
-[PASS] tool present device_list / device_status / recovery_screenshot / recovery_input / edl_detect / probe_push / net_verify / fastboot_flash
-[PASS] device_list ok | devices=[<serial_B>(system,<model_B>), <serial_A>(recovery,<model_A>)] connectableCount=2 ambiguous=True
-[PASS] device_list ambiguous | True
-[PASS] device_status no-serial -> MULTIPLE_DEVICES | MULTIPLE_DEVICES
-[PASS] device_status(serial) ok+mode | <serial_A> recovery
-[PASS] device_props model nonempty | <model_A>
+[PASS] tools/list count | count=60 expected=60
+[PASS] tools/list levels | {'L2': 17, 'L0': 34, 'L3': 1, 'L4': 3, 'L1': 5}
+[PASS] tool present device_list
+[PASS] tool present device_status
+[PASS] tool present recovery_screenshot
+[PASS] tool present recovery_input
+[PASS] tool present edl_detect
+[PASS] tool present probe_push
+[PASS] tool present net_verify
+[PASS] tool present fastboot_flash
+[PASS] device_list ok | devices=[{serial:7395f737, state:recovery, mode:recovery, model:2106118C, domain:adb}] connectableCount=1 targetSerial=7395f737 ambiguous=False fastbootCount=0
+[PASS] device_list has devices | n=1
+[PASS] device_list ambiguous=false (single) | False
+[PASS] selected device has serial | 7395f737
+[PASS] device_status(serial) ok | 7395f737
+[PASS] device_status(serial) mode | recovery
+[PASS] device_props model nonempty | 2106118C
 [PASS] probe_push dry-run confirm_required | True
 [PASS] probe_push executed to /tmp | /tmp/drmscreen64
-[PASS] recovery_screenshot ok+channel | drm_probe
+[PASS] recovery_screenshot ok+channel | skyward_capture
 [PASS] recovery_screenshot dims>0 | 1080x2400
 [PASS] recovery_screenshot cleanup | True
 [PASS] recovery_screenshot png on disk | True
@@ -292,7 +301,7 @@ recovery）执行 `recovery capture --count 1 /tmp/sky_cap_test` → 退出码 0
 raw 非 PNG/JPEG、首字节 `F3F3F3FF`（R,G,B,A 且 A=FF，与 `rgbx` 布局一致）。
 
 **单测**：`TestSkywardCapture`（stdout 解析、检测、argv[0] 加固软链、位置参数 argv 形态、分派、错误路径、
-端到端）共 27 项；**单测 330 全绿**。
+端到端）共 27 项；全库单测全绿（现况见 §4.1）。
 
 ---
 
@@ -337,8 +346,8 @@ python -m android_debug_mcp.server
 
 ```
 IMPORT_OK <REPO_ROOT>\src\android_debug_mcp\__init__.py
-INIT_OK {'name': 'android-debug-mcp', 'version': '0.2.0'}   # 从 C:\ 启动
-TOOLS 53
+INIT_OK {'name': 'android-debug-mcp', 'version': '0.2.11'}   # 本机 Python314 pip 安装（v0.2.11）
+TOOLS 60
 ```
 
 ---
