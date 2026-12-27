@@ -175,7 +175,10 @@ class TestDeviceStatusNoArg(LiveSmokeTest):
     def test_device_list_graceful(self):
         payload = self.call_payload("device_list", {})
         if payload.get("ok"):
-            self.assertIn("devices", payload["result"])
+            res = payload["result"]
+            self.assertIn("devices", res)
+            self.assertIn("fastbootCount", res)
+            self.assertIsInstance(res["fastbootCount"], int)
         else:
             assert_structured_error(self, payload)
 

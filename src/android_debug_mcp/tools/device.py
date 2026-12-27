@@ -23,6 +23,7 @@ from ._common import (
     arg_str,
     command_output,
     fastboot_domain_error,
+    fastboot_serials,
     fastboot_snapshot,
     policy_engine,
     read_only_snapshot,
@@ -61,7 +62,10 @@ def register(registry: ToolRegistry) -> None:
     registry.register(
         Tool(
             name="device_list",
-            description="`adb devices -l` 枚举全部设备（含 offline/unauthorized/offline 状态），并给出目标选择信息（targetSerial/ambiguous）。",
+            description="`adb devices -l` 枚举全部设备（含 offline/unauthorized 状态），"
+                        "并合并仅存在于 fastboot devices 的设备（domain=fastboot，mode=fastboot）；"
+                        "connectableCount/targetSerial/ambiguous 仍只按 adb 侧计算（fastboot 设备不参与目标解析）；"
+                        "fastbootCount 为合并进来的 fastboot-only 设备数。",
             input_schema={"type": "object", "properties": {}, "additionalProperties": False},
             annotations=dict(ANNOT_READ),
             risk_level="L0",
@@ -202,8 +206,29 @@ def register(registry: ToolRegistry) -> None:
 
 
 def device_list(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
-    """`adb devices -l` 全量枚举 + 目标选择信息（多设备歧义时如实标 ambiguous）。"""
-    return ctx.transport.device_inventory()
+    """`adb devices -l` 全量枚举 + 目标选择信息（多设备歧义时如实标 ambiguous）。
+
+    展示层合并仅存在于 `fastboot devices` 的设备（`domain=fastboot`，`mode=fastboot`）：
+    fastboot 态设备 adb 看不见（独立 USB 协议），但用户需要在一个列表里看到全部设备。
+    **目标解析契约不变**：`connectableCount` / `targetSerial` / `ambiguous` 仍只按 adb 侧
+    可连接设备计算——fastboot 设备不参与 resolve_serial（adb 侧工具无法操作它们），
+    `fastbootCount` 单独报告合并进来的 fastboot-only 设备数。
+    fastboot 枚举为 best-effort：失败静默跳过（本工具绝不因枚举失败而报错）。
+    """
+    inv = ctx.transport.device_inventory()
+    entries = list(inv.get("devices") or [])
+    adb_serials = {e.get("serial") for e in entries}
+    for e in entries:
+        e["domain"] = "adb"
+    added: List[str] = []
+    for serial in fastboot_serials(ctx):
+        if serial in adb_serials:
+            continue
+        added.append(serial)
+        entries.append({"serial": serial, "state": "fastboot", "mode": "fastboot", "domain": "fastboot"})
+    inv["devices"] = entries
+    inv["fastbootCount"] = len(added)
+    return inv
 
 
 def device_status(params: Dict[str, Any], ctx: Any) -> Dict[str, Any]:

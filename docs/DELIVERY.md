@@ -10,7 +10,7 @@
 | 项 | 值 |
 |---|---|
 | 包名 | `android-debug-mcp`（`src/` 布局，可 `pip install -e .`） |
-| 版本 | 0.2.10 |
+| 版本 | 0.2.11 |
 | 运行时 | Python ≥ 3.11，**零第三方运行时依赖** |
 | 入口点 | `android-debug-mcp = android_debug_mcp.server:main` |
 | 形态 | MCP **stdio**（`initialize / tools/list / tools/call`） |
@@ -19,7 +19,7 @@
 | 工具数 | **60**（L0=34/L1=5/L2=17/L3=1/L4=3） |
 | 错误码 | **27** 个（含 `MULTIPLE_DEVICES`，`actionable=blocker`） |
 
-### 1.1 版本变更（v0.2.1 – v0.2.10）
+### 1.1 版本变更（v0.2.1 – v0.2.11）
 
 #### v0.2.1
 
@@ -89,6 +89,14 @@ device/fastboot reboot `wait`+`timeoutMs` 目标态确认轮询；fastboot A/B �
    入口 `python tests/live/run_smoke.py` 或 `python -m unittest discover -s tests/live`）；
    默认单测收集不受影响（tests/unit 505 项）。
 
+#### v0.2.11
+
+1. **`device_list` 合并纯 fastboot 设备**：展示层把仅存在于 `fastboot devices` 的设备并入清单
+   （`domain=fastboot`、`mode=fastboot`），新增 `fastbootCount`；**目标解析契约不变**——
+   `connectableCount`/`targetSerial`/`ambiguous` 仍只按 adb 侧计算（fastboot 设备不参与
+   `resolve_serial`，adb 侧工具无法操作它们），fastboot 枚举 best-effort、失败静默跳过。
+   （v0.2.10 遗留限制①的补齐；transport 层契约未动，`resolve_serial`/`_wait_for_mode` 不受影响。）
+
 ---
 
 ## 2. 交付物清单
@@ -96,7 +104,7 @@ device/fastboot reboot `wait`+`timeoutMs` 目标态确认轮询；fastboot A/B �
 | 类别 | 路径 | 说明 |
 |---|---|---|
 | 源码 | `src/android_debug_mcp/` | `errors/config/exec/transport/registry/server/state/policy` + `edl_transport.py`、`edl_protocol.py`、`tools/`（60 工具，11 族） |
-| 单元测试 | `tests/unit/` | 505 个，全绿（见 §4.1） |
+| 单元测试 | `tests/unit/` | 509 个，全绿（见 §4.1） |
 | 集成测试 | `tests/integration/test_integration_device.py` | 真机 live 断言（见 §4.2） |
 | 规格 | `docs/SPEC.md` | §2 工具清单 / §3 错误码 / §4 策略 / §5 状态矩阵 / §8 三道闸 / §16 文案 |
 | 配置说明 | `docs/CONFIG.md` | 所有可调项 |
@@ -352,7 +360,7 @@ TOOLS 53
 | 非 root system 设备 `probe_push` | **未验证** | 当前两台均 root；探针以 `/tmp` 为默认 remote |
 | 双设备并发 `shell_bg`/录屏 | **未验证** | 仅按只读组合做双设备真机验证 |
 | 探针/截图对**其他机型**的通用性 | **部分验证** | 已在 MIX4（`<serial_A>`）与 15 Ultra（`<serial_B>`）两台 recovery 真机端到端验证（同一 msm_drm/DPU 路径、通道序一致）；其它 SoC/内核仍可能不同，建议保持 `unverified` 语义以便复验 |
-| **fastboot 域多设备** | **已支持（有残留限制）** | 已支持（`-s` 透传 + 多台歧义报 `MULTIPLE_DEVICES`）；仍存限制：①`device_list` 不合并仅存在于 fastboot 枚举的设备（`hint` 已指向 `fastboot_devices`）；②真机多 fastboot 设备场景未实测（单测以 argv 捕获断言） |
+| **fastboot 域多设备** | **已支持（有残留限制）** | 已支持（`-s` 透传 + 多台歧义报 `MULTIPLE_DEVICES` + `device_list` 展示合并 fastboot-only 设备）；仍存限制：①`targetSerial`/`ambiguous` 仍只按 adb 侧计算（设计如此：fastboot 设备不参与 `resolve_serial`，见 v0.2.11）；②真机多 fastboot 设备场景未实测（单测以 argv 捕获断言） |
 | macOS EDL 支持 | 不支持（D1） | 设计决策 |
 
 ---

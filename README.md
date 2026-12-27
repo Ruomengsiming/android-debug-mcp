@@ -74,7 +74,7 @@ python -m android_debug_mcp.server
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}
 // ← 响应
 {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},
-  "serverInfo":{"name":"android-debug-mcp","version":"0.2.10"}}}
+  "serverInfo":{"name":"android-debug-mcp","version":"0.2.11"}}}
 ```
 
 ### 第 2 步：列出工具 `tools/list`
@@ -133,7 +133,7 @@ python -m android_debug_mcp.server
 | `device_partitions` | L0 | P1 | 枚举分区表（`/proc/partitions`；fastboot 域走 `getvar`） |
 | `device_mounts` | L0 | P1 | 解析 `/proc/self/mountinfo`，`is_mount_point` 查询 |
 | `device_serial_check` | L0 | P1 | 校验 serial 与 `device.expected_serial` 一致 |
-| `device_list` | L0 | P1 | `adb devices -l` 枚举全部设备（含 offline/unauthorized），多设备歧义提示（`targetSerial`/`ambiguous`） |
+| `device_list` | L0 | P1 | `adb devices -l` 枚举全部设备（含 offline/unauthorized）+ 合并纯 fastboot 设备（`domain=fastboot`、`fastbootCount`）；`targetSerial`/`ambiguous` 仍只按 adb 侧计算 |
 | `device_reboot` | L2 | P1 | 显式目标 reboot（`adb reboot <target>`，禁裸 reboot；`wait`+`timeoutMs` 目标态确认） |
 | `device_adb_server_restart` | L2 | P1 | 重启主机 adb server（kill-server→start-server）并重新枚举（adb 半死自愈） |
 

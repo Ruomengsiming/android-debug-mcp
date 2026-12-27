@@ -152,5 +152,90 @@ class TestSerialParamPresence(unittest.TestCase):
         self.assertEqual(result["props"], {})
 
 
+class TestDeviceListFastbootMerge(unittest.TestCase):
+    """device_list 展示层合并 fastboot-only 设备（v0.2.11）；目标解析契约不变。"""
+
+    class _FbExec:
+        def __init__(self, devices_out):
+            self.devices_out = devices_out
+
+        def find_command(self, name):
+            return name
+
+        def run_host(self, argv, *, timeout_ms=None):
+            if "devices" in list(argv):
+                return _ExecResult(0, self.devices_out, "")
+            return _ExecResult(0, "", "")
+
+    class _InvTransport:
+        def __init__(self, entries):
+            self._entries = list(entries)
+
+        def device_inventory(self):
+            return {
+                "devices": [dict(e) for e in self._entries],
+                "connectableCount": sum(
+                    1 for e in self._entries if e.get("state") in ("device", "recovery")
+                ),
+                "targetSerial": None,
+                "ambiguous": True,
+            }
+
+    def _ctx(self, inventory, exec_=None):
+        from android_debug_mcp.tools import device as device_mod
+
+        self._handler = device_mod.device_list
+        return ToolContext(
+            config=FakeCfg(),
+            transport=self._InvTransport(inventory),
+            exec=exec_ if exec_ is not None else FakeExec(),
+            state=FakeState(),
+            policy=FakePolicy(),
+        )
+
+    def test_merges_fastboot_only_device(self):
+        ctx = self._ctx([], exec_=self._FbExec("FB1\tfastboot\n"))
+        out = self._handler({}, ctx)
+        self.assertEqual(len(out["devices"]), 1)
+        entry = out["devices"][0]
+        self.assertEqual(entry["serial"], "FB1")
+        self.assertEqual(entry["mode"], "fastboot")
+        self.assertEqual(entry["domain"], "fastboot")
+        self.assertEqual(out["fastbootCount"], 1)
+        self.assertEqual(out["connectableCount"], 0)
+        self.assertIsNone(out["targetSerial"])
+
+    def test_target_semantics_unchanged(self):
+        adb = [
+            {"serial": "AAA", "state": "device", "mode": "system"},
+            {"serial": "BBB", "state": "recovery", "mode": "recovery"},
+        ]
+        ctx = self._ctx(adb, exec_=self._FbExec("FB1\tfastboot\n"))
+        out = self._handler({}, ctx)
+        self.assertEqual(out["connectableCount"], 2)
+        self.assertIsNone(out["targetSerial"])
+        self.assertTrue(out["ambiguous"])
+        self.assertEqual(out["fastbootCount"], 1)
+        self.assertEqual(len(out["devices"]), 3)
+        # adb 条目补 domain 标记
+        self.assertTrue(all(e.get("domain") == "adb" for e in out["devices"][:2]))
+
+    def test_dedupe_by_serial(self):
+        adb = [{"serial": "AAA", "state": "device", "mode": "system"}]
+        ctx = self._ctx(adb, exec_=self._FbExec("AAA\tfastboot\nBBB\tfastboot\n"))
+        out = self._handler({}, ctx)
+        serials = [e["serial"] for e in out["devices"]]
+        self.assertEqual(serials.count("AAA"), 1)
+        self.assertEqual(serials.count("BBB"), 1)
+        self.assertEqual(out["fastbootCount"], 1)
+
+    def test_best_effort_without_fastboot_exec(self):
+        # FakeExec 无 run_host → fastboot_serials 吞异常返回 []，本工具绝不因此报错。
+        ctx = self._ctx([{"serial": "AAA", "state": "device", "mode": "system"}])
+        out = self._handler({}, ctx)
+        self.assertEqual(len(out["devices"]), 1)
+        self.assertEqual(out["fastbootCount"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

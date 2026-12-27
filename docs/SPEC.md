@@ -197,11 +197,15 @@
 - **dry-run**：`—`。
 
 #### `device_list`
-- **用途**：`adb devices -l` 全量枚举（含 offline/unauthorized），并给出目标选择信息（多设备歧义时如实标 `ambiguous`）。
+- **用途**：`adb devices -l` 全量枚举（含 offline/unauthorized），并给出目标选择信息（多设备歧义时如实标 `ambiguous`）；
+  **展示层合并仅存在于 `fastboot devices` 的设备**（`domain=fastboot`、`mode=fastboot`、`fastbootCount`）——
+  fastboot 态设备 adb 看不见（独立 USB 协议），但需在一个列表里可见。fastboot 枚举 best-effort，失败静默跳过。
 - **参数**：无（纯枚举）。
 - **返回**：
-  `{ devices: [ { serial, state, mode, model? } ], connectableCount, targetSerial, ambiguous }`；
+  `{ devices: [ { serial, state, mode, domain, model? } ], connectableCount, targetSerial, ambiguous, fastbootCount }`；
   `targetSerial` = 无显式 `serial` 时 `resolve_serial` 会选中的序列号；`ambiguous` = 多台可连接且未指定。
+  **`connectableCount`/`targetSerial`/`ambiguous` 仍只按 adb 侧可连接设备计算**（设计不变）：fastboot 设备
+  不参与 `resolve_serial`（adb 侧工具无法操作它们），`fastbootCount` 单独报告合并进来的 fastboot-only 设备数。
 - **可能错误**：`TOOL_MISSING`（无 adb）。枚举本身即使无可连接设备也完整返回（不抛 `DEVICE_GONE`）。
 - **前置条件**：无。**dry-run**：`—`。**审批级**：`L0`。
 
@@ -931,8 +935,8 @@
 | d | 多台可连接且 a/b 均无 | `MULTIPLE_DEVICES`（blocker） |
 | e | a/b 指定的 serial 不在场（未连接/离线/未授权） | `DEVICE_GONE` |
 
-`device_list` 是**纯枚举**：即使无可连接设备也完整返回 `{devices, connectableCount, targetSerial, ambiguous}`
-（不抛 `DEVICE_GONE`），供调用方先看清设备再定向。`serial` 一路透传到
+`device_list` 是**纯枚举**：即使无可连接设备也完整返回 `{devices, connectableCount, targetSerial, ambiguous, fastbootCount}`
+（不抛 `DEVICE_GONE`；fastboot-only 设备以 `domain=fastboot` 合并展示，不参与目标解析），供调用方先看清设备再定向。`serial` 一路透传到
 `read_only_snapshot(ctx, serial=…)`/`full_snapshot(…)` → `transport.device_status(serial=…)`/`state.snapshot(serial=…)`。
 
 ---
@@ -1803,8 +1807,9 @@ IPA ioctl 子命令 6/7 参数（本移植的猜测）；`IFLA_RMNET_MUX_ID` 取
 并按 §1.2 设计原则 6 / §12 的「未验证」泛化规则处理。**工具总数**：原 43 个 + `edl` 族 7 个 +
 **`recovery_screenshot`（system/recovery 域只读截图，Phase 2 已实现）** + **`device_list`（多设备枚举，L0，本次新增）**
 + **`recovery_input`（recovery 域触摸注入，L2，Phase 2 已实现）**
-= 53 个（v0.2.1 时点）；v0.2.2–v0.2.10 又新增 7 个（`device_reboot`、`fastboot_backup_partition`、
-`recovery_mounts`、`shell_stream_start`/`shell_stream_read`/`shell_stream_stop`、`device_adb_server_restart`）
+= 53 个（v0.2.1 时点）；v0.2.2–v0.2.11 又新增 7 个（`device_reboot`、`fastboot_backup_partition`、
+`recovery_mounts`、`shell_stream_start`/`shell_stream_read`/`shell_stream_stop`、`device_adb_server_restart`；
+v0.2.11 无新增工具）
 = **60 个**（以源码实际注册为准）。
 读者只看本文件即可安装、使用、判断「什么情况下它应当拒绝」。
 
